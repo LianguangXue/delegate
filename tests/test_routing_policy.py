@@ -3,6 +3,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 import copy
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -56,6 +57,13 @@ class RoutingPolicyTests(unittest.TestCase):
     self.env.stop()
     self.tmp.cleanup()
 
+  def _checkout(self) -> str:
+    repo = str(Path(self.tmp.name) / "repo")
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    subprocess.run(["git", "-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                    "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], check=True)
+    return repo
+
   def test_mixed_subtasks_choose_fast_daily_hard_without_relabeling_parent(self) -> None:
     fast = opt.plan("s", "run-known-check", operation="write", task_profile={**FAST, "validation": "tests"})
     daily = opt.plan("s", "implementation", operation="write", task_profile=DAILY)
@@ -79,7 +87,7 @@ class RoutingPolicyTests(unittest.TestCase):
 
   def test_retry_inherits_profile_and_tool_requirement_without_new_analysis_call(self) -> None:
     args = dict(session_id="s", agent="auto", model="auto", effort="auto", task="Execute known check",
-      acceptance="Exact output", rationale="Bounded", cwd=self.tmp.name, work_item="check", operation="write")
+      acceptance="Exact output", rationale="Bounded", cwd=self._checkout(), work_item="check", operation="write")
     with patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):
       first = service.run(**args, task_profile={**FAST, "validation": "tests"})
     st.update_job(first["id"], status="failed", inference_state="not_started", finished_at=time.time())
@@ -110,9 +118,10 @@ class RoutingPolicyTests(unittest.TestCase):
     self.assertTrue(any("Raised" in reason for reason in result["assessment"]["signals"]))
 
   def test_fixed_role_auto_uses_same_assessment_and_preserves_explicit_model_effort(self) -> None:
+    repo = self._checkout()
     with patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):
       result = service.run("s", "codex-builder", "auto", "auto", "Run a known checker", "Exact output", "Bounded",
-        self.tmp.name, work_item="fast", task_profile={**FAST, "validation": "tests"})
+        repo, work_item="fast", task_profile={**FAST, "validation": "tests"})
     self.assertEqual((result["model"], result["effort"]), ("gpt-6.1-terra", "low"))
     self.assertEqual(result["task_assessment"]["complexity"], "simple")
     st.update_job(result["id"], status="completed", finished_at=time.time())
@@ -150,7 +159,7 @@ class RoutingPolicyTests(unittest.TestCase):
   def test_profile_bound_plan_inherits_profile_but_rejects_changed_factors(self) -> None:
     plan = opt.plan("s", work_item="planned", operation="write", task_profile=DAILY)
     args = dict(session_id="s", agent=plan["agent"], model=plan["model"], effort=plan["effort"], task="Implement",
-      acceptance="Tests", rationale="Planned", cwd=self.tmp.name, work_item="planned", plan_id=plan["id"])
+      acceptance="Tests", rationale="Planned", cwd=self._checkout(), work_item="planned", plan_id=plan["id"])
     with self.assertRaisesRegex(ValueError, "differs from its plan"):
       service.run(**args, task_profile=HARD)
     with patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):

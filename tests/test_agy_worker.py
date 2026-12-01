@@ -160,6 +160,39 @@ class AgyWorkerTests(unittest.TestCase):
     self.assertEqual(cat["default_model"], agy_worker.DEFAULT_MODELS[0])
     self.assertIn("unavailable", cat["source"])
 
+  def test_catalog_intersection_does_not_resurrect_unavailable_default(self) -> None:
+    fake = self._make_fake_agy("print('gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)')")
+    config = {"kind": "antigravity", "enabled": True, "command": str(fake), "efforts": ["medium"],
+              "models": ["gemini-4-carbon-medium"], "default_model": "gemini-4-carbon-medium"}
+    unmatched = agy_worker.catalog(config)
+    self.assertEqual(unmatched["models"], [])
+    self.assertFalse(unmatched["launch_available"])
+    self.assertIsNone(unmatched["default_model"])
+    cfg = st.config()
+    cfg["providers"]["antigravity"] = config
+    st.write("config.json", cfg)
+    import service
+    with self.assertRaisesRegex(ValueError, "No eligible models confirmed"):
+      service.choose(cfg["agents"]["agy-advisor"], config, "antigravity", "gemini-4-carbon-medium", "medium")
+
+  def test_native_cache_split_uses_only_unambiguous_counters(self) -> None:
+    usage = {"input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 60, "total_tokens": 105}
+    def parse() -> dict:
+      return agy_worker.parse_output(json.dumps({"status": "SUCCESS", "response": "ok", "usage": usage}), {})
+    self.assertEqual(parse()["native_usage"], usage)
+    self.assertEqual(parse()["usage"], {})
+    usage["cache_read_tokens"] = 160
+    self.assertEqual(parse()["usage"]["cache_read_input_tokens"], 160)
+    usage["cache_read_tokens"] = 0
+    self.assertEqual(parse()["usage"]["input_tokens"], 100)
+
+  def test_partial_or_error_json_cannot_pass_with_a_zero_exit(self) -> None:
+    for payload in ({"status": "ERROR", "error": "synthetic failure"}, {"finished_reason": "print_timeout"},
+                    {"status": "CANCELLED"}):
+      with self.subTest(payload=payload), self.assertRaisesRegex(RuntimeError, "Antigravity worker error"):
+        agy_worker.parse_output(json.dumps({"response": "partial response", **payload}), {})
+    self.assertEqual(agy_worker.parse_output('{"status":"SUCCESS","response":"done"}', {})["result"], "done")
+
   def test_run_agy_permission_mapping_resume_json_and_text_fallback(self) -> None:
     """Verify permission flags, ``--conversation`` resume, ``DELEGATE_WORKER=1``, and JSON/text parsing."""
     capture_file = self.root / "agy_invocations.jsonl"
@@ -503,8 +536,7 @@ class AgyWorkerTests(unittest.TestCase):
     )
     self.assertEqual((rec_dual or {}).get("agent"), "agy-advisor")
     self.assertFalse(cfg["agents"]["agy-advisor"]["automatic"])
-    self.assertEqual(mapped_dual, "codex-reviewer")
-    self.assertTrue(cfg["agents"][mapped_dual]["automatic"])
+    self.assertEqual(mapped_dual, "auto")  # The planner selects from the authorized pool.
 
     cfg_disabled = copy.deepcopy(cfg)
     cfg_disabled["providers"]["codex"]["enabled"] = False
@@ -518,7 +550,7 @@ class AgyWorkerTests(unittest.TestCase):
       files=["src/core.py"],
       permissions="read-only",
     )
-    self.assertEqual(mapped_claude, "claude-explorer")
+    self.assertEqual(mapped_claude, "auto")
 
     with patch("service.start") as mock_start, patch("service.run") as mock_run:
       buf_inline = io.StringIO()
@@ -752,7 +784,8 @@ class AgyWorkerTests(unittest.TestCase):
 
     self.assertEqual(len(captured_calls), 2)
     for call_kw in captured_calls:
-      self.assertEqual(call_kw["agent"], "codex-reviewer")
+      self.assertEqual(call_kw["agent"], "auto")
+      self.assertEqual((call_kw["model"], call_kw["effort"]), ("auto", "auto"))
       self.assertEqual(call_kw["operation"], "read")
       if "workflow" in call_kw:
         self.assertEqual(call_kw["workflow"], "gate-review")

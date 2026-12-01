@@ -10,6 +10,7 @@ import shlex
 import stat
 import sys
 
+import attempts as at
 import capabilities
 import completion
 import gc_store
@@ -210,6 +211,7 @@ def _recommend(
   workflow: str = "auto",
   files: list[str] | None = None,
   estimated_lines: int | None = None,
+  task_profile: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Invoke ``advisory.recommend`` lazily with graceful zero-token fallback."""
   cfg_agents = st.config().get("agents", {})
@@ -223,6 +225,7 @@ def _recommend(
       required_files=req_files or None,
       estimated_lines=estimated_lines,
       configured_agents=cfg_agents,
+      task_profile=task_profile,
     )
   except ImportError:
     return _fallback_recommend(task, caller_host, workflow, req_files, estimated_lines, cfg_agents)
@@ -257,7 +260,8 @@ def _contract_snippet(workflow: str, blind_context: bool, review_gate: bool) -> 
     return _fallback_contract_snippet(blind_context=blind_context, review_gate=review_gate)
 
 
-def _format_advise_text(rec: dict[str, Any], caller_host: str, task: str) -> str:
+def _format_advise_text(rec: dict[str, Any], caller_host: str, task: str, files: list[str] | None = None,
+                        estimated_lines: int | None = None) -> str:
   """Format ``advisory.recommend`` output into a compact 2-3 line summary."""
   action = str(rec.get("action") or "delegate")
   wf = str(rec.get("workflow") or "auto")
@@ -274,9 +278,9 @@ def _format_advise_text(rec: dict[str, Any], caller_host: str, task: str) -> str
   tag_suffix = (" [" + ", ".join(tags) + "]") if tags else ""
   line1 = f"[advise host={caller_host} workflow={wf} action={action}] {agent} {model}/{effort}{tag_suffix}"
   line2 = "reason: " + str(rec.get("reason") or "Deterministic zero-token route.")
-  if action == "keep_inline" or not rec.get("agent"):
+  if action == "keep_inline":
     line3 = "next: keep inline in current host session (skip worker handoff)"
-  elif action == "escalate_to_user":
+  elif action == "escalate_to_user" or not rec.get("agent"):
     line3 = "next: review round cap reached; summarize options and escalate decision to user"
   else:
     flags = " --host " + shlex.quote(caller_host)
@@ -286,10 +290,13 @@ def _format_advise_text(rec: dict[str, Any], caller_host: str, task: str) -> str
       flags += " --blind"
     if rec.get("review_gate"):
       flags += " --review-gate"
-    preview_raw = task.strip().splitlines()[0][:48] if task.strip() else "TASK"
-    quoted_agent = shlex.quote(str(rec["agent"]))
-    quoted_preview = shlex.quote(preview_raw)
-    line3 = f"next: delegate-agent ask {quoted_agent} {quoted_preview}{flags}"
+    if files:
+      flags += " --files " + shlex.join(files)
+    if estimated_lines is not None:
+      flags += f" --lines {estimated_lines}"
+    # Avoid turning a truncated preview into an executable task.
+    prompt = shlex.quote(task) if task and len(task) <= 160 and "\n" not in task else "-"
+    line3 = f"next: delegate-agent ask auto {prompt}{flags}"
   return "\n".join((line1, line2, line3))
 
 
@@ -366,15 +373,6 @@ def _pick_deepseek_agent(cfg: dict[str, Any], write_mode: bool) -> str:
   return "deepseek-docs"
 
 
-def _is_auto_eligible(name: str, cfg: dict[str, Any]) -> bool:
-  """Return True only when ``name`` is enabled, ``automatic=True``, and its provider is enabled."""
-  role = cfg.get("agents", {}).get(name)
-  if not isinstance(role, dict) or not role.get("enabled") or not role.get("automatic"):
-    return False
-  prov = cfg.get("providers", {}).get(role.get("provider", ""))
-  return isinstance(prov, dict) and bool(prov.get("enabled"))
-
-
 def resolve_ask_target(
   target: str,
   cfg: dict[str, Any],
@@ -384,25 +382,28 @@ def resolve_ask_target(
   workflow: str,
   files: list[str],
   permissions: str,
+  operation: str | None = None,
   estimated_lines: int | None = None,
+  task_profile: dict[str, Any] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
   """Map ``delegate-agent ask <target>`` shorthand to a concrete configured agent name.
 
   Args:
-    target: Shorthand alias or exact configured agent name.
+    target: Shorthand alias, auto for cross-provider planning, or exact configured agent name.
     cfg: Current delegate configuration dictionary.
     caller_host: Canonical caller host string.
     task: Task instruction string.
     workflow: Requested advisory workflow name.
     files: Normalized required file list.
     permissions: Normalized permission tier or ``auto``.
+    operation: Optional explicit read or write intent.
     estimated_lines: Optional estimated changed line count for inline break-even check.
 
   Returns:
     Tuple of ``(agent_name, advisory_recommendation_or_none)``.
 
   Raises:
-    ValueError: If ``target`` is empty, unrecognized, or ``auto`` has no automatic-eligible role.
+    ValueError: If ``target`` is empty or unrecognized.
   """
   agents = cfg.get("agents", {})
   providers = cfg.get("providers", {})
@@ -413,36 +414,14 @@ def resolve_ask_target(
     return key, None
 
   norm_perms = capabilities.normalize_permissions(permissions)
-  write_mode = norm_perms not in {"auto", "read-only"}
+  write_mode = operation == "write" if operation else norm_perms not in {"auto", "read-only"}
   lowered = key.lower()
   if lowered == "auto":
     rec = _recommend(
-      task, caller_host=caller_host, workflow=workflow, files=files, estimated_lines=estimated_lines
+      task, caller_host=caller_host, workflow=workflow, files=files, estimated_lines=estimated_lines,
+      task_profile=task_profile,
     )
-    if rec.get("action") in {"keep_inline", "escalate_to_user"}:
-      return "", rec
-    rec_agent = rec.get("agent")
-    if isinstance(rec_agent, str) and _is_auto_eligible(rec_agent, cfg):
-      return rec_agent, rec
-    desired_ws = "worktree" if write_mode else "read-only"
-    preferred = ["codex-builder", "claude-builder"] if write_mode else [
-      "codex-reviewer", "claude-explorer"
-    ]
-    for cand in preferred:
-      if _is_auto_eligible(cand, cfg):
-        return cand, rec
-    for name, role in agents.items():
-      if _is_auto_eligible(name, cfg) and role.get("workspace") == desired_ws:
-        prov_kind = providers.get(role.get("provider", ""), {}).get("kind")
-        if prov_kind != caller_host:
-          return name, rec
-    for name, role in agents.items():
-      if _is_auto_eligible(name, cfg) and role.get("workspace") == desired_ws:
-        return name, rec
-    for name in agents:
-      if _is_auto_eligible(name, cfg):
-        return name, rec
-    raise ValueError("No enabled automatic-pool agent available for 'ask auto'; specify an explicit target")
+    return "auto", rec
 
   direct_map = {
     "codex": "codex-builder" if write_mode and "codex-builder" in agents else "codex-reviewer",
@@ -549,11 +528,15 @@ def _run_ask(args: argparse.Namespace) -> int:
     workflow=effective_wf,
     files=files,
     permissions=perms,
-    estimated_lines=getattr(args, "lines", None),
+    operation=args.operation,
+    estimated_lines=args.lines,
+    task_profile=args.task_profile,
   )
-  if args.target.strip().lower() == "auto" and (adv_rec or {}).get("action") in {
-    "keep_inline", "escalate_to_user"
-  }:
+  automatic = agent_name == "auto"
+  pinned = any(value not in (None, "auto") for value in (args.model, args.effort))
+  if automatic and not pinned and (adv_rec or {}).get("action") in {"keep_inline", "escalate_to_user"} and not (
+      args.task_profile or args.operation or args.progress_file or files or perms != "auto" or args.review_gate or args.blind
+      or effective_wf in {"dual-plan", "gate-review"}):
     act = str((adv_rec or {}).get("action"))
     wf = str((adv_rec or {}).get("workflow") or effective_wf or "auto")
     reason = str((adv_rec or {}).get("reason") or "Handle inline without spawning a worker.")
@@ -562,14 +545,17 @@ def _run_ask(args: argparse.Namespace) -> int:
     return 0
   blind = bool(args.blind or (adv_rec or {}).get("blind_context"))
   gate = bool(args.review_gate or (adv_rec or {}).get("review_gate"))
-  model, effort = _resolve_model_effort(
-    agent_name, cfg, args.model, args.effort, adv_rec, gate, files, task_text
-  )
-  role = cfg.get("agents", {}).get(agent_name, {})
-  is_write = (
-    perms not in {"auto", "read-only"}
-    or (perms == "auto" and role.get("workspace") == "worktree")
-  )
+  if automatic:
+    effective_wf = (adv_rec or {}).get("workflow") or effective_wf
+    model, effort = args.model or "auto", args.effort or "auto"
+  else:
+    model, effort = _resolve_model_effort(agent_name, cfg, args.model, args.effort, None, gate, files, task_text)
+  role_hint = (adv_rec or {}).get("agent") if automatic else agent_name
+  role = cfg.get("agents", {}).get(role_hint, {})
+  is_write = perms not in {"auto", "read-only"} or (perms == "auto" and role.get("workspace") == "worktree")
+  operation = args.operation or ("write" if is_write else "read")
+  if args.operation and (not automatic or perms != "auto") and (operation == "write") != is_write:
+    raise ValueError("--operation conflicts with the selected role or --permissions")
   acceptance = (
     "Return a 2-tier BLOCKING vs ADVISORY review with file:line evidence."
     if gate
@@ -589,7 +575,7 @@ def _run_ask(args: argparse.Namespace) -> int:
     "rationale": rationale,
     "cwd": workdir,
     "one_shot": True,
-    "operation": "write" if is_write else "read",
+    "operation": operation,
     "permissions": perms,
     "required_files": files or None,
     "background": bool(args.background),
@@ -603,14 +589,26 @@ def _run_ask(args: argparse.Namespace) -> int:
   if (blind or gate) and ("blind_context" not in sig_params or "review_gate" not in sig_params):
     context_text = _contract_snippet(effective_wf, blind, gate)
   call_kwargs["context"] = context_text
-  if "escalate" in sig_params and effort == "xhigh":
+  if args.escalate:
     call_kwargs["escalate"] = True
+  if args.progress_file is not None:
+    call_kwargs["progress_file"] = args.progress_file
+  if args.task_profile is not None:
+    call_kwargs["task_profile"] = args.task_profile
+  if args.lines is not None:
+    call_kwargs["estimated_lines"] = args.lines
 
   receipt = starter(**call_kwargs)
   if not isinstance(receipt, dict) or "id" not in receipt or ("action" in receipt and "status" not in receipt):
-    print(result_delivery.serialize(receipt))
+    if isinstance(receipt, dict) and receipt.get("action") == "main":
+      print("[ask auto action=main] " + str(receipt.get("reason", "")))
+    else:
+      print(result_delivery.serialize(receipt))
     return 0
 
+  route = (receipt.get("selection") or {}).get("reason")
+  if route:
+    print("route: " + route, file=sys.stderr)
   job_id = str(receipt["id"])
   res_agent = str(receipt.get("agent") or agent_name)
   res_model = str(receipt.get("model") or model)
@@ -718,6 +716,10 @@ def parser() -> argparse.ArgumentParser:
   ask.add_argument("--cwd", default=None, help="Working directory (default: current directory)")
   ask.add_argument("--model", default=None, help="Explicit model override")
   ask.add_argument("--effort", default=None, help="Explicit reasoning effort override")
+  ask.add_argument("--progress-file", help="Cwd-relative computation progress output for a write job")
+  ask.add_argument("--operation", choices=["read", "write"], help="Read-only analysis or isolated edits")
+  ask.add_argument("--task-profile", type=json.loads, metavar="JSON", help="Structured task_profile used by delegate_run")
+  ask.add_argument("--escalate", action="store_true", help="Authorize policy-eligible model escalation")
   ask.add_argument("--workflow", default="auto", help="Advisory workflow tag")
   ask.add_argument("--blind", action="store_true", help="Enforce blind independent second-opinion contract")
   ask.add_argument("--review-gate", action="store_true", help="Enforce 2-tier BLOCKING vs ADVISORY review gate")
@@ -762,7 +764,10 @@ def parser() -> argparse.ArgumentParser:
       group.add_argument("--all", action="store_true", help="Explicit full text on stdout; host limits may apply")
       sub.add_argument("--force", action="store_true", help="Explicitly replace an existing export file")
     if name == "verify":
-      sub.add_argument("--verdict", choices=["accepted", "needs-work", "blocked"], required=True)
+      sub.add_argument("--verdict", choices=["accepted", "needs-work", "blocked"], required=True,
+        help="Acceptance of the worker deliverable")
+      sub.add_argument("--subject-evidence", default="", help="Evidence specific to the reviewed subject")
+      sub.add_argument("--subject-verdict", choices=at.SUBJECT_VERDICTS, help="Outcome for the reviewed subject")
       group = sub.add_mutually_exclusive_group(required=True)
       group.add_argument("--evidence")
       group.add_argument("--evidence-file")
@@ -806,7 +811,7 @@ def main(
       if args.json:
         print(result_delivery.serialize(rec))
       else:
-        print(_format_advise_text(rec, caller, task_text))
+        print(_format_advise_text(rec, caller, task_text, files, args.lines))
       return 0
     if args.command == "ask":
       if os.environ.get("DELEGATE_WORKER"):
@@ -854,6 +859,10 @@ def main(
         result = dispatch("delegate_control", {"session_id": args.session_id, "action": "status"})
       elif args.command == "verify":
         evidence = read_text(args.evidence_file, 65536, "Evidence") if args.evidence_file is not None else args.evidence
+        if args.subject_evidence:
+          arguments["subject_evidence"] = args.subject_evidence
+        if args.subject_verdict is not None:
+          arguments["subject_verdict"] = args.subject_verdict
         result = dispatch("delegate_job", {**arguments, "verdict": args.verdict, "evidence": evidence})
       elif args.command == "result" and (args.output is not None or args.all):
         if args.output is not None and not args.output.strip():

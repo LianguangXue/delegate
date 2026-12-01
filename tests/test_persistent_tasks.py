@@ -167,6 +167,45 @@ class PersistentTests(unittest.TestCase):
     self.command(lid, "advance")
     self.assertEqual(pt.load(lid)["cycle"], 2)
 
+  def test_accepted_finding_retries_same_step_and_requires_subject_resolution(self) -> None:
+    lid = self.start(max_cycles=2)
+    self.actor(lid)
+    with patch("service.run", side_effect=self.fake_dispatch):
+      self.assertTrue(pt.tick(lid))
+      first = pt.load(lid)["current_job"]
+      self.complete(first)
+      pt.manage("s", "result", lid)
+      receipt = delegate.TOOL_FUNCTIONS["delegate_loop"](
+        "s", "verify", lid, verdict="accepted", subject_verdict="needs-work", evidence="First defect reproduced")
+      self.assertEqual((receipt["review"], receipt["subject_verdict"]), ("accepted", "needs-work"))
+      self.assertFalse(pt.tick(lid))
+      self.assertEqual(pt.load(lid)["status"], "blocked")
+      self.assertEqual(pt.manage("s", "status", lid)["child"]["subject_verdict"], "needs-work")
+      with self.assertRaisesRegex(ValueError, "Advance requires resolving the subject findings"):
+        self.command(lid, "advance")
+      with self.assertRaisesRegex(ValueError, "Goal acceptance requires resolving the subject findings"):
+        self.command(lid, "finish", verdict="accepted", evidence="Attempted goal acceptance")
+
+      self.command(lid, "retry", run_spec={"task": "Review the revised subject"})
+      self.actor(lid)
+      self.assertTrue(pt.tick(lid))
+      second = pt.load(lid)["current_job"]
+      self.complete(second)
+      pt.manage("s", "result", lid)
+      pt.manage("s", "verify", lid, verdict="accepted", evidence="Second report checked")
+      self.assertFalse(pt.tick(lid))
+      with self.assertRaisesRegex(ValueError, "Advance requires resolving the subject findings"):
+        self.command(lid, "advance")
+      pt.manage("s", "verify", lid, verdict="accepted", subject_verdict="needs-work", evidence="Second defect reproduced")
+      with self.assertRaisesRegex(ValueError, "Review round cap"):
+        self.command(lid, "retry")
+      self.assertEqual(pt.load(lid)["current_job"], second)
+      self.assertEqual(pt.load(lid)["completed_cycles"], 1)
+      pt.manage("s", "verify", lid, verdict="accepted", subject_verdict="passed", evidence="Parent confirmed resolution")
+      self.command(lid, "advance")
+    self.assertEqual(self.created[0][1]["work_item"], self.created[1][1]["work_item"])
+    self.assertEqual(pt.load(lid)["cycle"], 2)
+
   def test_crash_after_child_registration_adopts_without_another_model_call(self) -> None:
     lid = self.start()
     self.actor(lid)

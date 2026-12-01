@@ -110,10 +110,10 @@ class McpHotReloadTests(unittest.TestCase):
     }))
 
   def test_mcp_hot_reloads_on_plugin_update_and_local_marketplace(self) -> None:
-    """Upgrade a running MCP server 0.28.x -> 0.29.0 -> 0.29.1 in-place with notifications."""
+    """Upgrade a running MCP server 0.28.x -> future releases in-place with notifications."""
     base_ver = runtime_image.VERSION
     v1 = _copy_release(self.root, base_ver)
-    v2 = _copy_release(self.root, "0.29.0")
+    v2 = _copy_release(self.root, "9.9.1")
     self._register_user_plugin(v1, base_ver)
     env = {
       **os.environ,
@@ -161,14 +161,14 @@ class McpHotReloadTests(unittest.TestCase):
           "tool_response": {"content": [{"type": "text", "text": json.dumps(ctrl1)}]},
         })
 
-      # 1. Simulate external `claude plugin update` to 0.29.0 while MCP keeps running!
-      self._register_user_plugin(v2, "0.29.0")
+      # 1. Simulate external `claude plugin update` to 9.9.1 while MCP keeps running!
+      self._register_user_plugin(v2, "9.9.1")
       notif_msgs = _read_rpc_until(
         proc, lambda xs: any(m.get("method") == "notifications/tools/list_changed" for m in xs), timeout=10.0,
       )
       self.assertTrue(any(m.get("method") == "notifications/tools/list_changed" for m in notif_msgs))
 
-      # Calling delegate_control(status) returns 0.29.0 while preserving outer identity!
+      # Calling delegate_control(status) returns 9.9.1 while preserving outer identity!
       proc.stdin.write((json.dumps({
         "jsonrpc": "2.0", "id": 3, "method": "tools/call",
         "params": {"name": "delegate_control", "arguments": {"session_id": "s-hot", "action": "status"}},
@@ -176,7 +176,7 @@ class McpHotReloadTests(unittest.TestCase):
       proc.stdin.flush()
       msgs3 = _read_rpc_until(proc, lambda xs: any(m.get("id") == 3 for m in xs))
       ctrl2 = json.loads(next(m["result"] for m in msgs3 if m.get("id") == 3)["content"][0]["text"])
-      self.assertEqual(ctrl2["server_runtime"]["version"], "0.29.0")
+      self.assertEqual(ctrl2["server_runtime"]["version"], "9.9.1")
       self.assertTrue(ctrl2["server_runtime"]["hot_reloaded"])
       self.assertEqual(ctrl2["server_runtime"]["identity"], outer_id)
 
@@ -184,14 +184,14 @@ class McpHotReloadTests(unittest.TestCase):
       with patch.dict(os.environ, hook_env):
         self.assertEqual(st.session("s-hot")["runtime_handshakes"]["mcp__delegate"]["version"], base_ver)
 
-      # 2. Simulate editing a local directory marketplace to 0.29.1 even BEFORE plugin update!
+      # 2. Simulate editing a local directory marketplace to 9.9.2 even BEFORE plugin update!
       mkt_dir = self.root / "mkt-repo"
       (mkt_dir / ".claude-plugin").mkdir(parents=True)
       (mkt_dir / ".claude-plugin" / "marketplace.json").write_text(json.dumps({
         "name": "local-delegation",
         "plugins": [{"name": "delegate", "source": "./plugins/delegate"}],
       }))
-      v3 = _copy_release(mkt_dir / "plugins", "0.29.1")
+      v3 = _copy_release(mkt_dir / "plugins", "9.9.2")
       (mkt_dir / "plugins" / "delegate").unlink() if (mkt_dir / "plugins" / "delegate").is_symlink() else None
       v3.rename(mkt_dir / "plugins" / "delegate")
       (self.claude_dir / "plugins" / "known_marketplaces.json").write_text(json.dumps({
@@ -219,10 +219,10 @@ class McpHotReloadTests(unittest.TestCase):
       proc.stdin.flush()
       msgs5 = _read_rpc_until(proc, lambda xs: any(m.get("id") == 5 for m in xs))
       ctrl3 = json.loads(next(m["result"] for m in msgs5 if m.get("id") == 5)["content"][0]["text"])
-      self.assertEqual(ctrl3["server_runtime"]["version"], "0.29.1")
+      self.assertEqual(ctrl3["server_runtime"]["version"], "9.9.2")
       self.assertEqual(ctrl3["server_runtime"]["identity"], outer_id)
 
-      # 3. Broken syntax edit in marketplace must NOT crash or break the running 0.29.1 server.
+      # 3. Broken syntax edit in marketplace must NOT crash or break the running 9.9.2 server.
       broken_file = mkt_dir / "plugins" / "delegate" / "scripts" / "service.py"
       broken_file.write_text("def broken(:\n")
       os.utime(broken_file, None)
@@ -274,22 +274,22 @@ class McpHotReloadTests(unittest.TestCase):
       self.assertIn("predates delegate >=0.26.7", denied)
 
   def test_backend_rejects_a_manifest_that_mislabels_running_code(self) -> None:
-    pkg = _copy_release(self.root, "0.29.0")
+    pkg = _copy_release(self.root, "9.9.1")
     version_file = pkg / "scripts" / "runtime_image.py"
-    version_file.write_text(version_file.read_text().replace('VERSION = "0.29.0"', 'VERSION = "0.28.0"'))
+    version_file.write_text(version_file.read_text().replace('VERSION = "9.9.1"', 'VERSION = "0.28.0"'))
     with patch.dict(os.environ, {"DELEGATE_STATE_DIR": str(self.state_dir),
                                  "CLAUDE_CONFIG_DIR": str(self.claude_dir)}):
       with self.assertRaisesRegex(ValueError, "does not match the selected release"):
-        mcp_reload.BackendClient(pkg / "scripts" / "delegate.py", "0.29.0", "fixture", "", None)
+        mcp_reload.BackendClient(pkg / "scripts" / "delegate.py", "9.9.1", "fixture", "", None)
 
   def test_broken_import_upgrade_fails_closed_and_close_never_orphans_client(self) -> None:
     """Keep serving prior runtime on syntax-valid import failure and close cleanly mid-refresh."""
     base_ver = runtime_image.VERSION
     v1 = _copy_release(self.root, base_ver)
-    v_bad = _copy_release(self.root, "0.29.0")
+    v_bad = _copy_release(self.root, "9.9.1")
     svc = v_bad / "scripts" / "service.py"
     svc.write_text("import nonexistent_broken_module_xyz\n" + svc.read_text())
-    self._register_user_plugin(v_bad, "0.29.0")
+    self._register_user_plugin(v_bad, "9.9.1")
     env = {
       **os.environ,
       "DELEGATE_STATE_DIR": str(self.state_dir),
@@ -316,7 +316,7 @@ class McpHotReloadTests(unittest.TestCase):
     self.assertFalse(ctrl["server_runtime"]["hot_reloaded"])
 
     # Shutdown race: close() while BackendClient.__init__ is mid-flight must close the new client.
-    self._register_user_plugin(v_bad, "0.29.0")
+    self._register_user_plugin(v_bad, "9.9.1")
     entered = threading.Event()
     release_init = threading.Event()
     closed_instances: list[object] = []

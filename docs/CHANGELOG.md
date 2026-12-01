@@ -3,6 +3,20 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.29.1
+
+- Document official Antigravity headless delegation and an opt-in scoped advisor profile.
+- Restrict opted-in scoped roles to their configured workflows and workspace.
+- Require a confirmed native AGY model catalog for launch. Reject error or incomplete terminal envelopes and retain native usage without guessing the cache split.
+- Route Gemini 4 Hydrogen in the fast lane.
+
+## delegate 0.29.0
+
+- Worker report acceptance and the outcome for its subject have separate verdicts and evidence. Quality calibration and gate retries use the appropriate verdict. See [review verification](REVIEWS.md).
+- Automatic CLI and MCP dispatch compare eligible roles, models, efforts, quota headroom and expected work in one plan. The receipt records the deciding factor and the closest alternative backend when available. Three comparable worker cost samples can inform an estimate even when parent overhead is unknown.
+- Write jobs on all backends can opt into a small `progress_file` with progress counters and a declared stage artifact. New Codex threads can also save a stage note, preserve a declared output of up to 1 MiB and monitor numeric progress before a native wait. Status and inspect expose the checkpoint and cumulative native waiting time.
+- Worktree jobs check the Git checkout and HEAD before registration. Commit-enabled jobs check declared paths against the projected ignore rules, then recheck the prepared worktree before inference and staging.
+
 ## delegate 0.28.1
 
 - Install the Antigravity adapter in the config directory read by the agy CLI.

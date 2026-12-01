@@ -144,6 +144,60 @@ class QuotaEfficiencyTests(unittest.TestCase):
       )
       self.assertTrue(preflight["git_repo"])
 
+  def test_worktree_requires_existing_head_before_registration(self) -> None:
+    empty = self.root / "empty"
+    subprocess.run(["git", "init", "-q", str(empty)], check=True)
+    with patch("service.subprocess.Popen") as spawn, patch("registration.commit_locked") as register:
+      for cwd, reason in ((self.root, "Git checkout"), (empty, "valid Git HEAD")):
+        with self.subTest(cwd=cwd), self.assertRaisesRegex(ValueError, reason) as exc:
+          service.run("s1", "codex-builder", "gpt-6.1-sol", "medium", "Edit", "Done", "Why", str(cwd))
+        self.assertIn(str(cwd), str(exc.exception))
+        self.assertIn("permissions='read-only'", str(exc.exception))
+      spawn.assert_not_called()
+      register.assert_not_called()
+    self.assertEqual(st.session("s1")["jobs"], [])
+    with patch("service.catalog", side_effect=self._catalog), patch("service.quota", side_effect=self._quota), \
+        patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):
+      result = service.run("s1", "codex-builder", "gpt-6.1-sol", "medium", "Inspect", "Evidence", "Why",
+                           str(self.root), permissions="read-only")
+    self.assertEqual(st.job(result["id"])["role"]["workspace"], "read-only")
+
+  def test_commit_admission_uses_repo_root_and_resumed_worktree(self) -> None:
+    repo = self._init_repo()
+    sub = repo / "sub"
+    sub.mkdir()
+    (repo / ".gitignore").write_text("/cache/\n/README.md\nsub/blocked/\n/:magic\n/literal\n")
+    (sub / "keep").write_text("tracked nested cwd\n")
+    (sub / ".gitignore").write_text("/nested/\n")
+    worker.git(str(repo), "add", ".gitignore", "sub/keep", "sub/.gitignore")
+    worker.git(str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "commit", "-qm", "ignore files")
+    target = self.root / "resumed"
+    worker.git(str(repo), "worktree", "add", "--detach", str(target))
+    args = ("s1", "codex-builder", "gpt-6.1-sol", "medium", "Edit", "Done", "Why", str(sub))
+    options = {"allow_commit": True, "commit_message": "Edit files"}
+    with patch("service.catalog", side_effect=self._catalog), patch("service.quota", side_effect=self._quota), \
+        patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())) as spawn:
+      with patch.dict(os.environ, {"GIT_DIR": str(self.root / "wrong"), "GIT_GLOB_PATHSPECS": "1",
+                                   "GIT_INDEX_FILE": str(self.root / "wrong-index")}):
+        for path in ("cache/out.txt", "sub/blocked/out.txt", "sub/nested/out.txt", ":magic"):
+          with self.subTest(path=path), self.assertRaisesRegex(ValueError, "ignores declared commit_paths"):
+            service.run(*args, **options, commit_paths=[path])
+        spawn.assert_not_called()
+        self.assertEqual(st.session("s1")["jobs"], [])
+        first = service.run(*args, **options, commit_paths=["README.md", "sub/new.md", "lit*"])
+      (target / ".gitignore").write_text("/resume-only\n")
+      st.update_job(first["id"], cwd=str(target / "sub"), worktree=str(target), status="completed",
+                    finished_at=time.time(), thread_id="resume-fixture")
+      spawn.reset_mock()
+      with self.assertRaisesRegex(ValueError, "ignores declared commit_paths.*resume-only"):
+        service.run(*args, **options, commit_paths=["resume-only"], resume_job=first["id"])
+      spawn.assert_not_called()
+      self.assertEqual(st.session("s1")["jobs"], [first["id"]])
+      resumed = service.run(*args, resume_job=first["id"])
+      self.assertEqual(st.job(resumed["id"])["cwd"], str(target / "sub"))
+      self.assertFalse((self.root / "wrong-index").exists())
+
   def test_zero_token_capacity_and_infra_failures_do_not_consume_attempts(self) -> None:
     """Classify 0-token provider capacity/infra failures as ``not_started`` and compute ``recovery_advice``."""
     job = {

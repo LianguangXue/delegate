@@ -80,3 +80,28 @@ Python、replay 或访问其 cwd 以外的 brief；需要 shell 的阶段必须�
 参考 [Anthropic 的编排模式](https://www.anthropic.com/research/building-effective-agents)：
 按任务需要拆分、并行和迭代，使用清楚的评价条件。这里只采用这些设计原则，
 没有把早期文章中的框架细节视作当前宿主功能。
+
+## 0.29 的日常用法
+
+如未指定后端，使用跨后端自动派发并查看实际选型回执。只读文案和独立方案复核可纳入限定范围的 AGY 试运行。见 [AGY 推荐配置](ANTIGRAVITY.zh-CN.md)。
+
+在已开启自动委派的会话中，下面的命令会用现有的额度和模型目录比较已启用、允许自动选择、满足权限与能力要求的后端。主 agent 已经有能力就地完成小任务时，规划可直接返回 `main`。手工指定的角色和模型继续走定向派发。
+
+```sh
+delegate-agent ask auto "检查结算说明与舍入规则是否一致" --workflow gate-review \
+  --operation read --files docs/settlement.md --session-id SID --host codex
+```
+
+主会话可用 `--task-profile '<JSON>'` 传入与 MCP 相同的子任务评估。已知必须运行测试时，填写 `validation="tests"` 或 `requires_shell=true`。CLI 的 `--model`、`--effort` 可约束自动候选；固定角色的 `model=auto` 仅在该角色内选择。候选判断会考虑账户保留线、文件权限、模型能力、可用 effort 和预计 token 量。API 余额与订阅百分比分别处理。`selection.reason` 给出取舍依据，`alternative` 给出可比较的备选。父用量缺失时显示“已观测 worker + 估计交接成本”。候选比较本身无需模型推理。
+
+### 长计算的阶段检查点
+
+所有后端的可写任务都可以在 `delegate_run` 中显式指定 cwd 相对路径 `progress_file="replay-progress.json"`，或在 `ask` 中传 `--progress-file replay-progress.json`。该路径计入声明的输出。计算程序在写完阶段产物后原子更新这个小 JSON，包含整数 `completed`、`total`，可附 `checkpoint_note` 和指向其他声明输出的 `checkpoint_file`。运行时采集变更并保存最新有效的进度检查点，结束时再采一次。未更新的旧清单不会标作本次计算进度。
+
+在支持新版动态工具的 Codex 线程中，长计算进入等待前先把部分结果或可恢复的清单原子写入工作目录。需要让 Delegate 保留文件副本时，父任务先在 `output_files` 中声明该文件。子任务调用示例：
+
+```json
+{"path":"replay.done","timeout_seconds":0,"checkpoint_note":"已保存前 120 个分片，从 121 继续","checkpoint_file":"partial-manifest.json","progress_file":"replay-progress.json"}
+```
+
+`delegate_wait` 接受一个完成文件或一个已验证的本任务 PID。等待注册时记录检查点。可选的 `checkpoint_file` 要求是 cwd 内的普通文件，最大 1 MiB，适合保存恢复清单；大结果由计算程序自行分批落盘。通过 `delegate_job status/inspect` 获取 `last_wait_artifact.saved_path`、长度和 SHA-256。恢复前核对 SHA-256。阶段文件跟随 job 的 GC 生命周期。进度文件由计算程序原子更新为 `{"completed":120,"total":2254}`。运行时约每 15 秒读取一次数值，等待结束再采一次。旧线程可继续使用原有等待参数。其他执行后端和旧记录缺少这类观测时，看板显示未知或部分测量。原生等待计时不能推出模型实际推理时长。

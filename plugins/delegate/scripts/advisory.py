@@ -660,8 +660,8 @@ def recommend(
       role = agents.get("agy-advisor", {})
       prov = providers.get(role.get("provider", "antigravity"), {})
       model = _pick_model(
-        ("gemini-4-neon-medium", "gemini-4-neon-high"),
-        "neon", "antigravity", role, prov, cfg, "gemini-4-neon-medium",
+        ("gemini-4-carbon-medium", "gemini-4-hydrogen-medium", "gemini-4-neon-medium"),
+        "carbon", "antigravity", role, prov, cfg, "gemini-4-carbon-medium",
       )
       return _pack(
         "delegate", "copy-ux", "agy-advisor", model, "medium", sensitive_scope=sensitive,

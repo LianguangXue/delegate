@@ -53,7 +53,8 @@ TOOL_FUNCTIONS = {
 DESCRIPTIONS = {
   "delegate_loop": (
     "Persistent tasks/loops: mode=persistent stops each cycle for parent verification; "
-    "mode=loop requires token_budget>0 and max_cycles 1..100. Survives MCP exit."
+    "mode=loop requires token_budget>0 and max_cycles 1..100. Survives MCP exit. "
+    "Verify can record an independent subject_verdict."
   ),
   "delegate_host": (
     "Codex/DSH/Antigravity one-time conversation registration to obtain session_id "
@@ -98,7 +99,7 @@ DESCRIPTIONS = {
     "ONLY on user request (never store raw secrets)."
   ),
   "delegate_run": (
-    "Dispatch a bounded worker (agent/model/effort explicit or 'auto' to classify, plan, and run). "
+    "Auto compares eligible backends and reports selection.reason plus an alternative. Exact model/effort constrain auto. "
     "DeepSeek defaults to deepseek-flash (avoid v4-pro unless requested). On Codex, use terra (simple) "
     "or sol medium/high (standard); reserve astra STRICTLY for genuinely complex tasks (architecture, "
     "system-wide high risk, or unverified high risk/uncertainty) with escalate=true under sol-first. "
@@ -111,7 +112,8 @@ DESCRIPTIONS = {
     "Manage jobs (list/status/result/watch/inspect/runtime/extend/tell/cancel/detach/archive/verify). "
     "result_view=auto avoids duplicate echoes; file exports full Markdown report. "
     "Prefer watch+waiter over repeated 50s polling; "
-    "check inspect/recovery_advice before retrying; verify records accepted/needs-work/blocked with evidence."
+    "check inspect/recovery_advice before retrying; verify records deliverable acceptance and optional "
+    "subject_verdict with evidence."
   ),
 }
 
@@ -247,6 +249,11 @@ def tool_list() -> list[dict[str, Any]]:
           "auto avoids repeat echoes; page rereads; summary metadata only; "
           "file exports full Markdown path."
         ),
+      }
+    if "subject_verdict" in properties:
+      properties["subject_verdict"] = {
+        "type": "string", "enum": list(at.SUBJECT_VERDICTS),
+        "description": "Verify only. Outcome for the reviewed subject. verdict still refers to the deliverable.",
       }
     if name == "delegate_control":
       properties["action"] = {"type": "string", "enum": ["status", "on", "off", "manual", "gc"], "default": "status"}

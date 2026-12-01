@@ -216,6 +216,11 @@ def environment_brief(value: dict[str, Any]) -> str:
     json.dumps([r["path"] for r in snapshot.get("files", [])]) +
     ". Other uncommitted edits were not copied. Compare against these inherited inputs; do not discard them. "
     "A scoped authorized commit may include inherited edits only within approved commit_paths.\n") if snapshot else ""
+  if value.get("progress_file"):
+    inputs += ("COMPUTATION PROGRESS: Before a long wait, atomically save a stage artifact and update " +
+               json.dumps(value["progress_file"]) + ' with {"completed":n,"total":N,"checkpoint_note":"resume step"}. '
+               "Optionally include checkpoint_file naming a declared output of at most 1 MiB. Update the manifest "
+               "after the artifact is durable. Delegate observes it without model calls; verify the final result separately.\n")
   if value.get("required_files") or value.get("output_files"):
     inputs += ("FILE CONTRACT: " + json.dumps({"required_files": value.get("required_files", []),
       "output_files": value.get("output_files", [])}) +
@@ -260,6 +265,11 @@ def environment_brief(value: dict[str, Any]) -> str:
     "The wait itself uses no inference; process exit/file existence still requires result validation. "
     if value.get("worker_wait_supported", not bool(value.get("thread_id"))) else
     "This legacy resumed thread has no delegate_wait tool; ask the parent to supervise long waits rather than repeatedly polling. ")
+  if value.get("worker_wait_checkpoint_supported", not bool(value.get("thread_id"))):
+    waiting += ("Before a long wait, save incremental output. Pass checkpoint_note with completed work and a resume step; "
+                "checkpoint_file can preserve an existing declared cwd-relative output up to 1 MiB. "
+                "For long calculations, have the command update a cwd-relative progress_file atomically with "
+                'integer {"completed": n, "total": N}; report completion separately. ')
   roots_note = "; writableRoots=" + json.dumps(execution["writable_roots"]) if execution.get("writable_roots") else ""
   return (inputs + "RUNTIME: approval=never; execution profile=" + execution["profile"] +
     "; sandbox_mode=" + str(execution["sandbox_mode"]) + "; networkAccess=" + str(execution["network_access"]) +
@@ -371,7 +381,9 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       "serviceTierForTurn": "default", "input": [{"type": "text", "text": prompt}]},
       timeout=120)
     turn_id = response["turn"]["id"]
-    st.update_job(job_id, turn_id=turn_id, phase="executing", inference_state="running")
+    native_wait = {"worker_wait_total_seconds": 0.0} if value.get("worker_wait_supported") else {}
+    st.update_job(job_id, turn_id=turn_id, phase="executing", inference_state="running", **native_wait)
+    monitor = worker_wait.ProgressMonitor(value)
     final_messages: dict[str, str] = {}
     last_control = 0.0
     last_heartbeat = 0.0
@@ -418,6 +430,7 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
               except Exception as exc:
                 message_status(job_id, i, "not-delivered", str(exc))
         if now - last_heartbeat > 10:
+          monitor.sample()
           st.update_job(job_id, heartbeat=time.time())
           last_heartbeat = now
       if stop_at and now - stop_at > 15:
@@ -631,7 +644,9 @@ def claude_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       st.update_job(job_id, execution_started_at=time.time(), progress_observable=False, phase="executing")
       runtime.settings(job_id)
       deadline = runtime.deadline(value, started)
+      monitor = worker_wait.ProgressMonitor(value)
       while proc.poll() is None:
+        monitor.sample()
         current = runtime.settings(job_id)
         deadline = runtime.deadline(current, started)
         if current["cancel_requested"] or time.monotonic() >= deadline:
@@ -739,6 +754,8 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     "cli_session": cli_sid,
     "thread_id": cli_sid or value.get("thread_id"),
   }
+  if result.get("native_usage"):
+    outcome["agy_usage"] = result["native_usage"]
   if result.get("permission_denials"):
     outcome["permission_denials"] = result["permission_denials"]
   return outcome
@@ -750,6 +767,7 @@ def main(job_id: str) -> None:
   outcome = {"status": "failed", "error": "Worker stopped before completion"}
   runtime_verified = False
   prepared_worktree_here = False
+  progress_workspace_ready = False
   def interrupted(signum: int, frame: Any) -> None:
     raise InterruptedError("Worker interrupted by signal " + str(signum))
   signal.signal(signal.SIGTERM, interrupted)
@@ -769,6 +787,9 @@ def main(job_id: str) -> None:
     value = st.job(job_id)
     value["cwd"] = cwd
     commits.prepare(value)
+    if value.get("progress_file"):
+      value["_progress_before_launch"] = worker_wait.read_progress(Path(cwd), value["progress_file"])
+    progress_workspace_ready = True
     prompt = packet(value)
     if value["provider"]["kind"] == "codex":
       outcome = codex_worker(value, prompt)
@@ -791,6 +812,11 @@ def main(job_id: str) -> None:
       st.update_job(job_id, recovery={"action": "select_source_inputs_or_return_report_text",
         "note": "No model was started. Select exact draft paths with source_inputs for a builder, or use a read-only reviewer and return the report as text. Do not commit, stash or discard source changes just to dispatch."})
   finally:
+    if progress_workspace_ready and value.get("progress_file"):
+      try:
+        worker_wait.ProgressMonitor(value).sample(force=True)
+      except (OSError, ValueError) as exc:
+        outcome["progress_warning"] = str(exc)[:300]
     current = st.job(job_id)
     if runtime_verified:
       runtime.finalize_shutdown(current)

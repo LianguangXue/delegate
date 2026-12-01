@@ -103,7 +103,15 @@ def _inspect(session_id: str, action: str = "check", job_id: str = "",
     value = snapshot(job, files)
     if any(v is None for v in value["files"].values()):
       raise ValueError("Checkpoint evidence must exist")
-    st.update_job(job_id, evidence_checkpoint=value, checkpoint_at=time.time(), review="pending", review_evidence="")
+    with st.locked():
+      job = st.job(job_id)
+      job.update(evidence_checkpoint=value, checkpoint_at=time.time(), review="pending")
+      if job.get("subject_verdict") == "passed":
+        job["subject_verdict"] = None
+        job.pop("subject_evidence", None)
+      if job.get("subject_verdict") not in {"needs-work", "blocked"}:
+        job["review_evidence"] = ""
+      st.write("job-" + st.key(job_id) + ".json", job)
     return {"checkpoint": value, "scope": "Only named files and HEAD; not all project dependencies"}
   if action != "check":
     raise ValueError("action must be check/checkpoint/metrics")

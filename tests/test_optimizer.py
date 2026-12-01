@@ -308,7 +308,9 @@ class PlannerTests(unittest.TestCase):
   def test_failed_validation_escalates_model_and_preserves_retry_effort(self) -> None:
     service.control("s", "on", strategy="preserve-claude")
     job = {"id": "old", "agent": "codex-reviewer", "model": "fixture-luna", "effort": "low",
-           "status": "completed", "review": "needs-work", "work_item": "main", "provider_name": "codex",
+           "status": "completed", "review": "needs-work", "subject_verdict": None,
+           "review_evidence": "The report misses the required control case",
+           "work_item": "main", "provider_name": "codex",
            "provider": {"kind": "codex"}, "complexity": "simple"}
     st.write("job-old.json", job)
     task = ac.load(self.task["id"]); task["jobs"] = ["old"]; ac.save(task)

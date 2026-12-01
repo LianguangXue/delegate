@@ -18,6 +18,8 @@ Fast CLI one-liners (also usable as fallback if MCP tools are not loaded in an o
 - One-line worker ask: `delegate-agent ask <codex|codex-review|codex-build|claude-review|claude-build|deepseek|agy> "task" --host antigravity [--blind] [--review-gate]`
 - Raw JSON-RPC fallback: `delegate-agent call antigravity <<'JSON'` with `{"name":"...","arguments":{...}}`.
 
+For automatic dispatch, use `ask auto` or `delegate_run(agent="auto", model="auto", effort="auto")` with the task profile. The receipt explains the selected route and an alternative. When a review report correctly finds a defect, verify the report as `accepted` and record `subject_verdict="needs-work"` with evidence.
+
 ## Zero-Token Dispatch Rules & 4×4 Cross-Platform Matrix
 
 Any host (`claude`, `codex`, `antigravity`/`agy`, `dsh`) can orchestrate all 4 worker backends:

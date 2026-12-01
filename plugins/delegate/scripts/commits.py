@@ -1,10 +1,12 @@
 """Explicit, scoped local commits for isolated delegate worktrees."""
 from pathlib import Path, PurePosixPath
 from typing import Any
-import subprocess
 import os
+import subprocess
 from contextvars import ContextVar
 from functools import wraps
+
+import workspaces
 
 _CURRENT_JOB = ContextVar("delegate_commit_job", default=None)
 
@@ -37,22 +39,24 @@ def validate(allowed: bool, message: str, paths: list[str] | None, workspace: st
     if not isinstance(value, str) or not value.strip():
       raise ValueError("Invalid commit path")
     path = PurePosixPath(value)
-    if path.is_absolute() or not path.parts or any(p in {"..", ".git"} for p in path.parts) or '\\' in value:
+    if (path.is_absolute() or not path.parts or any(p in {"..", ".git"} for p in path.parts)
+        or "\\" in value or "\0" in value):
       raise ValueError("Commit paths must stay within the worktree and exclude Git metadata")
 
 
 def git(cwd: Path, *args: str) -> str:
   """Run Git without shell expansion; preserve author identity configured by the user."""
-  env = {k:v for k,v in os.environ.items() if not k.startswith("GIT_") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))}
+  ignore_check = args[0] == "check-ignore"
+  literal = [] if ignore_check else ["--literal-pathspecs"]
   from lifecycle import identity, mark_helper, stop_owned
   import storage as st
   job_id = _CURRENT_JOB.get()
   if job_id:
     mark_helper(job_id, True)
   try:
-    proc = subprocess.Popen(["git", "--literal-pathspecs", "-C", str(cwd), *args],
-    stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
-      text=True, env=env, start_new_session=True)
+    proc = subprocess.Popen(["git", *literal, "-C", str(cwd), *args],
+      stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL,
+      env=workspaces.git_environment(), start_new_session=True)
   except OSError:
     if job_id:
       mark_helper(job_id, False)
@@ -62,9 +66,10 @@ def git(cwd: Path, *args: str) -> str:
     if job_id:
       mark_helper(job_id, False, record)
     output, error = proc.communicate(timeout=30)
-    if proc.returncode:
-      raise ValueError("Git commit helper failed: " + error[-2000:])
-    return output.strip()
+    if proc.returncode and not (ignore_check and proc.returncode == 1):
+      raise ValueError("Git commit helper failed: " + os.fsdecode(error)[-2000:])
+    text = os.fsdecode(output)
+    return text if "\0" in text else text.strip()
   finally:
     if record:
       stop_owned(proc, record)
@@ -106,6 +111,7 @@ def prepare(value: dict[str, Any]) -> None:
       if (not source_inputs.verify(value, cwd) or changed - {""} - expected
           or git(cwd, "diff", "--cached", "--name-only")):
         raise ValueError("Commit-enabled task requires clean or verified source_inputs-only worktree; preserve earlier edits")
+    workspaces.check_commit_paths(cwd, value["commit_paths"], git)
     import storage as st
     st.update_job(value["id"], commit_base_head=git(cwd, "rev-parse", "HEAD"))
 
@@ -129,6 +135,7 @@ def create(value: dict[str, Any]) -> dict[str, Any]:
   before = git(cwd, "rev-parse", "HEAD")
   if before != value.get("commit_base_head"):
     raise ValueError("Worktree HEAD changed during the task; inspect before committing")
+  workspaces.check_commit_paths(cwd, value["commit_paths"], git)
   git(cwd, "add", "--", *value["commit_paths"])
   if not git(cwd, "diff", "--cached", "--name-only"):
     return {"status": "no-changes", "head": before}

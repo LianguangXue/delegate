@@ -217,7 +217,8 @@ def describe(loop: dict[str, Any]) -> dict[str, Any]:
   current = child(loop) or (child(loop, loop["previous_job"]) if loop.get("previous_job") else None)
   summary = service.summary(current) if current else {}
   public_child = {k: v for k, v in summary.items() if k in {
-    "id", "agent", "model", "effort", "status", "review", "error", "runtime", "attempt", "record_path", "job_runtime_version"}}
+    "id", "agent", "model", "effort", "status", "review", "subject_verdict", "error", "runtime", "attempt",
+    "record_path", "job_runtime_version"}}
   if public_child.get("error") and len(str(public_child["error"])) > 2000:
     public_child.update(error=str(public_child["error"])[:2000], error_truncated=True)
   host = st.session(loop["session_id"]).get("host_kind", "claude")
@@ -280,6 +281,17 @@ def _adopt(loop: dict[str, Any]) -> dict[str, Any] | None:
   return matches[0] if matches else None
 
 
+def _step_subject_verdict(loop: dict[str, Any], current: dict[str, Any] | None) -> str | None:
+  """Keep the latest explicit subject finding across retries of the same step."""
+  if not current or current.get("subject_verdict") or loop["attempt"] <= 1:
+    return current.get("subject_verdict") if current else None
+  for job_id in reversed(ac.load(loop["task_id"])["jobs"]):
+    job = st.job(job_id)
+    if job.get("work_item") == current["work_item"] and job.get("subject_verdict"):
+      return job["subject_verdict"]
+  return None
+
+
 def tick(loop_id: str) -> bool:
   """Advance deterministic supervision once; return false when the controller should exit."""
   import service
@@ -327,6 +339,7 @@ def tick(loop_id: str) -> bool:
     event(loop_id, "paused", "Paused without starting another model call", pending=loop.get("pending") if current else None,
       resolved_no_child=(loop.get("pending") or {}).get("key") if not current else None)
     return False
+  subject_blocked = _step_subject_verdict(loop, current) in {"needs-work", "blocked"}
   if current and (current["status"] != "completed" or current.get("error") or current.get("review") in {"blocked", "needs-work"}):
     event(loop_id, "blocked", "Child failed or needs work; explicitly retry the same cycle after inspection",
           settled_job=current["id"])
@@ -334,9 +347,11 @@ def tick(loop_id: str) -> bool:
   if current and loop.get("settled_job") != current["id"]:
     cycles = sorted(set(loop.get("completed_cycle_ids", []) + [loop["cycle"]]))
     count = len(cycles)
-    status = "completed" if count >= loop["max_cycles"] else "awaiting_review" if loop["mode"] == "persistent" else "waiting"
-    loop = event(loop_id, status, "Cycle ended; result collection and acceptance remain required", completed_cycles=count,
-      completed_cycle_ids=cycles,
+    status = ("blocked" if subject_blocked else "completed" if count >= loop["max_cycles"]
+              else "awaiting_review" if loop["mode"] == "persistent" else "waiting")
+    note = ("Resolve subject findings before continuing" if subject_blocked
+            else "Cycle ended; result collection and acceptance remain required")
+    loop = event(loop_id, status, note, completed_cycles=count, completed_cycle_ids=cycles,
       settled_job=current["id"], next_run_at=time.time() + loop["interval_seconds"])
     if status in IDLE:
       return False
@@ -344,6 +359,9 @@ def tick(loop_id: str) -> bool:
     if settled_usage["unknown_attempts"] or (loop["token_budget"] and settled_usage["tokens"]["processed_tokens"] >= loop["token_budget"]):
       event(loop_id, "blocked", "Unknown usage or token budget reached; no additional inference authorized")
       return False
+  if subject_blocked:
+    event(loop_id, "blocked", "Resolve subject findings before continuing")
+    return False
   if loop["status"] in IDLE:
     return False
   if (current and loop["completed_cycles"] >= loop["max_cycles"]) or loop["cycle"] > loop["max_cycles"]:
@@ -530,10 +548,13 @@ def manage(session_id: str, action: str = "list", loop_id: str = "", mode: str =
            interval_seconds: int | None = None, token_budget: int | None = None,
            trigger_file: str = "", stop_file: str = "", one_shot: bool = False,
            job_id: str = "", message: str = "", verdict: str = "", evidence: str = "",
-           result_offset: int = 0, result_limit: int = 24000, result_sha256: str = "", result_view: str = "auto") -> Any:
+           result_offset: int = 0, result_limit: int = 24000, result_sha256: str = "", result_view: str = "auto",
+           subject_verdict: str | None = None, subject_evidence: str = "") -> Any:
   """Create/control explicit bounded persistent work; only dispatching a child can consume inference."""
   import service
   st.key(session_id)
+  if (subject_verdict is not None or subject_evidence) and action != "verify":
+    raise ValueError("subject_verdict is only for verify")
   if type(one_shot) is not bool:
     raise ValueError("one_shot must be boolean")
   if action == "list":
@@ -624,7 +645,8 @@ def manage(session_id: str, action: str = "list", loop_id: str = "", mode: str =
     if not current:
       raise ValueError("No child has started")
     return service.jobs(session_id, action, current["id"], message=message, verdict=verdict, evidence=evidence,
-      result_offset=result_offset, result_limit=result_limit, result_sha256=result_sha256, result_view=result_view)
+      result_offset=result_offset, result_limit=result_limit, result_sha256=result_sha256, result_view=result_view,
+      subject_verdict=subject_verdict, subject_evidence=subject_evidence)
   if action == "pause":
     update(loop_id, requested="pause")
     ensure_controller(loop_id)
@@ -643,12 +665,21 @@ def manage(session_id: str, action: str = "list", loop_id: str = "", mode: str =
     if action in {"advance", "retry"}:
       if current and (current["status"] in ACTIVE or alive(current.get("worker_identity")) or group_running(current.get("backend_identity"))):
         raise ValueError("Current child has not stopped; supervise/cancel before advancing")
+      step_verdict = _step_subject_verdict(loop, current)
       if action == "advance" and (not current or current.get("review") != "accepted" or not current.get("collected_at")):
         raise ValueError("Advance requires collected and accepted step evidence; goal acceptance remains separate")
+      if action == "advance" and step_verdict in {"needs-work", "blocked"}:
+        raise ValueError("Advance requires resolving the subject findings and verifying the subject passed")
       if action == "advance" and loop["completed_cycles"] >= loop["max_cycles"]:
         raise ValueError("Cycle limit reached; explicitly increase limits before advancing")
-      if action == "retry" and (not current or (current["status"] == "completed" and current.get("review") != "needs-work")):
-        raise ValueError("Retry requires failed execution or needs-work review; it retains the same cycle/work_item")
+      if action == "retry":
+        if current and step_verdict in {"needs-work", "blocked"}:
+          import optimizer
+          decision = optimizer.work_state(ac.load(loop["task_id"]), current["work_item"])
+          if decision:
+            raise ValueError(decision["reason"])
+        elif not current or (current["status"] == "completed" and current.get("review") != "needs-work"):
+          raise ValueError("Retry requires failed execution or needs-work review; it retains the same cycle/work_item")
     cfg = st.config()
     policy_active = (cfg.get("model_policy", {}).get("mode") == "sol-first"
       or bool(cfg.get("model_policy", {}).get("deny_models"))
@@ -698,6 +729,8 @@ def manage(session_id: str, action: str = "list", loop_id: str = "", mode: str =
     if verdict == "accepted" and current and (current["status"] != "completed" or current.get("error")
         or not current.get("collected_at") or current.get("review") != "accepted"):
       raise ValueError("Goal acceptance requires collecting/accepting the latest step and actual goal evidence")
+    if verdict == "accepted" and _step_subject_verdict(loop, current) in {"needs-work", "blocked"}:
+      raise ValueError("Goal acceptance requires resolving the subject findings and verifying the subject passed")
     event(loop_id, "completed", "Parent recorded goal verdict", requested="pause", review=verdict, evidence=evidence[:4000])
     with st.locked():
       ledger = ac.load(loop["task_id"])

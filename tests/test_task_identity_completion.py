@@ -82,12 +82,15 @@ class WorkIdentityTests(unittest.TestCase):
     with patch('inspection.inspect',return_value={'blockers':[]}):
       self.assertEqual(optimizer.work_state(task,key)['action'],'reuse')
 
-  def test_legacy_quality_evidence_matches_at_delayed_worker_check(self) -> None:
+  def test_report_quality_evidence_on_legacy_work_item_matches_at_delayed_worker_check(self) -> None:
     old=self.seed();old.update(review='needs-work',review_evidence='Concrete wrong invariant')
     st.write('job-jold.json',old)
     cfg=st.config();cfg['model_policy']={'mode':'sol-first'};st.write('config.json',cfg)
     key=optimizer.default_work_item(old['task'],old['acceptance'],old['context'],old['source_cwd'],'read')
     job={**old,'id':'jnew','work_item':key,'model':'gpt-6-astra','quality_escalation_from':'jold','escalate':False}
+    with self.assertRaisesRegex(ValueError,'sol-first'):
+      dispatch_policy.check_job(job)
+    service.jobs('s','verify','jold',verdict='needs-work',evidence='The report misstates the invariant')
     dispatch_policy.check_job(job)
     with self.assertRaisesRegex(ValueError,'sol-first'):
       dispatch_policy.check_job({**job,'work_item':'auto-unrelated'})

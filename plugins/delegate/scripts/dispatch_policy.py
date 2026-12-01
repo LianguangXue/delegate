@@ -4,6 +4,7 @@ from fnmatch import fnmatchcase
 
 import storage as st
 import routing_policy
+import attempts as at
 
 
 def validate(value: dict[str, Any]) -> None:
@@ -79,16 +80,16 @@ def reason(
   if policy.get('mode') == 'sol-first' and routing_policy.family(model) == 'astra':
     quality_failure = (policy.get('quality_escalation', True) and previous
       and previous.get('status') == 'completed' and not previous.get('error')
-      and routing_policy.family(previous.get('model', '')) == 'sol' and previous.get('review') == 'needs-work'
+      and routing_policy.family(previous.get('model', '')) == 'sol' and at.report_needs_work(previous)
       and bool(previous.get('review_evidence')))
     if not escalate and not quality_failure:
       return (
-        'sol-first requires escalate=true (only for complex tasks) or an evidenced Sol needs-work review '
+        'sol-first requires escalate=true (only for complex tasks) or an evidenced Sol report rejection '
         'before Astra; split/replan or use Sol to conserve Codex quota'
       )
     if not quality_failure and complexity in {'trivial', 'simple', 'standard'}:
       return (
-        'sol-first reserves Codex Astra strictly for complex tasks (or evidenced Sol needs-work escalation); '
+        'sol-first reserves Codex Astra strictly for complex tasks (or evidenced Sol report rejection); '
         'use Sol (medium/high effort) or Terra for non-complex tasks'
       )
   return ''

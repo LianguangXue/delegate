@@ -9,6 +9,8 @@ Keep the returned logical session_id in this conversation and pass it to all del
 tools. Do not reuse another parent session's ID. Reconnects can re-register the same
 native ID; missing IDs must not be guessed from profile/user names.
 
+For automatic dispatch, use `ask auto` or `delegate_run(agent="auto", model="auto", effort="auto")` with the task profile. The receipt explains the selected route and an alternative. When a review report correctly finds a defect, verify the report as `accepted` and record `subject_verdict="needs-work"` with evidence.
+
 ## 4×4 Cross-Host Matrix & Zero-Token Dispatch Rules (0.28.0)
 
 Fast CLI one-liners across all 4 hosts (`claude`, `codex`, `antigravity`/`agy`, `dsh`):

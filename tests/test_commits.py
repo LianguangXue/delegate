@@ -50,6 +50,26 @@ class CommitTests(unittest.TestCase):
     (self.wt/'answer.txt').write_text('new');commits.git(self.wt,'add','answer.txt')
     with self.assertRaises(ValueError):commits.create(st.job('jfixture'))
     self.assertTrue(commits.git(self.wt,'diff','--cached','--name-only'))
+
+  def test_worker_rechecks_ignore_rule_changes_before_staging(self):
+    self.job["commit_paths"].append("cache/new.txt")
+    st.write("job-jfixture.json", self.job)
+    commits.prepare(self.job)
+    (self.wt / "answer.txt").write_text("new")
+    (self.wt / ".gitignore").write_text("cache/\n")
+    (self.wt / "cache").mkdir()
+    (self.wt / "cache/new.txt").write_text("ignored")
+    with self.assertRaisesRegex(ValueError, "ignores declared commit_paths"):
+      commits.create(st.job("jfixture"))
+    self.assertFalse(commits.git(self.wt, "diff", "--cached", "--name-only"))
+
+  def test_worker_rechecks_actual_ignore_rules_before_recording_commit_base(self):
+    self.job["commit_paths"] = ["cache/new.txt"]
+    st.write("job-jfixture.json", self.job)
+    (self.src / ".git/info/exclude").write_text("cache/\n")
+    with self.assertRaisesRegex(ValueError, "ignores declared commit_paths"):
+      commits.prepare(self.job)
+    self.assertNotIn("commit_base_head", st.job("jfixture"))
   def test_malformed_paths_and_source_checkout_are_rejected(self):
     with self.assertRaises(ValueError):commits.validate(True,'message','answer.txt','worktree')
     with self.assertRaises(ValueError):commits.validate(True,None,['answer.txt'],'worktree')

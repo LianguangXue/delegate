@@ -4,6 +4,40 @@ import ast
 import re
 
 
+SUBJECT_VERDICTS = ("passed", "needs-work", "blocked")
+
+
+def reviewer_role(job: dict[str, Any]) -> bool:
+  """Recognize recorded review roles, including old rows with only an agent name."""
+  workspace = (job.get("role") or {}).get("workspace")
+  agent = str(job.get("agent", ""))
+  return bool(job.get("review_gate") or job.get("workflow") == "gate-review" or agent.endswith("-reviewer")
+              or (workspace == "read-only" and not agent.endswith("-builder")))
+
+
+def ambiguous_review(job: dict[str, Any]) -> bool:
+  """Recognize old negative reviewer verdicts whose evidence could describe either outcome."""
+  # A present null records a deliverable review with no subject judgment.
+  return ("subject_verdict" not in job and job.get("review") in {"needs-work", "blocked"}
+          and reviewer_role(job))
+
+
+def report_needs_work(job: dict[str, Any]) -> bool:
+  """Use a known deliverable rejection as a model retry signal."""
+  return job.get("review") == "needs-work" and not ambiguous_review(job) and model_attempted(job)
+
+
+def counts_gate_round(job: dict[str, Any]) -> bool:
+  """Count subject revisions and preserve the legacy gate-role rule."""
+  if job.get("subject_verdict") == "needs-work":
+    return True
+  if "subject_verdict" in job or job.get("review") != "needs-work" or job.get("status") != "completed":
+    return False
+  workspace = (job.get("role") or {}).get("workspace")
+  return bool(job.get("review_gate") or job.get("workflow") == "gate-review"
+              or (workspace != "worktree" and not str(job.get("agent", "")).endswith("-builder")))
+
+
 def positive_usage(job: dict[str, Any]) -> bool:
   """Let observed usage override any stale not-started marker."""
   raw = job.get("usage_delta")

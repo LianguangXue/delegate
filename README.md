@@ -2,7 +2,11 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.26.5. Activation is configurable; new installations default off.
+Version 0.29.1. Activation is configurable; new installations default off.
+
+Antigravity can run as a Delegate subagent through the official `agy -p` interface. See [AGY setup and trial routing](docs/ANTIGRAVITY.zh-CN.md).
+
+Use `delegate-agent ask auto` or `delegate_run(agent="auto", model="auto", effort="auto", ...)` to compare permitted backends before dispatch. For an independent review, set `workflow="gate-review"`. After collecting the report, record its acceptance and the subject outcome separately. See [daily workflow and checkpoints](docs/ORCHESTRATION.zh-CN.md) and [review verification](docs/REVIEWS.md).
 
 Parent agents can now choose subagent permissions directly on `delegate_run` / `delegate_plan`
 via `permissions` (`auto`, `read-only`, `workspace-write`, `workspace-shell`), overriding a

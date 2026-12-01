@@ -66,6 +66,18 @@ class SubagentPermissionTests(unittest.TestCase):
     self.env.stop()
     self.temp.cleanup()
 
+  def _checkout(self, name: str = "repo") -> str:
+    repo = str(self.root / name)
+    subprocess.run(["git", "init", "-q", repo], check=True)
+    worker.git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+               "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture")
+    return repo
+
+  def _resumable_checkout(self, repo: str) -> str:
+    worktree = str(self.root / "resumed")
+    worker.git(repo, "worktree", "add", "--detach", worktree)
+    return worktree
+
   def test_worktree_root_relocates_outside_dot_claude(self) -> None:
     dot_claude_state = self.root / "home" / ".claude" / "delegate"
     xdg_data = self.root / "xdg_data"
@@ -280,6 +292,7 @@ class SubagentPermissionTests(unittest.TestCase):
       }, one_shot=True, mode="persistent")
 
   def test_optimizer_plan_workspace_shell_and_pool_override(self) -> None:
+    repo = self._checkout()
     service.control("s", "on", strategy="preserve-claude")
     codex_models = {"models": [{"model": "gpt-6.1-sol", "supportedReasoningEfforts": [
       {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}]}
@@ -312,14 +325,14 @@ class SubagentPermissionTests(unittest.TestCase):
          patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):
       with self.assertRaisesRegex(ValueError, "file tools only"):
         service.run("s", planned["agent"], planned["model"], planned["effort"], "Fix bug", "Tests pass",
-                    "Use plan", str(self.root), plan_id=planned["id"], work_item=planned["work_item"],
+                    "Use plan", repo, plan_id=planned["id"], work_item=planned["work_item"],
                     permissions="workspace-write")
       with self.assertRaisesRegex(ValueError, "differ from this plan"):
         service.run("s", planned_inspect["agent"], planned_inspect["model"], planned_inspect["effort"],
-                    "Edit doc", "Checked", "Use plan", str(self.root), plan_id=planned_inspect["id"],
+                    "Edit doc", "Checked", "Use plan", repo, plan_id=planned_inspect["id"],
                     work_item=planned_inspect["work_item"], permissions="workspace-write")
       dispatched = service.run("s", planned["agent"], planned["model"], planned["effort"], "Fix bug", "Tests pass",
-                               "Use plan", str(self.root), plan_id=planned["id"], work_item=planned["work_item"])
+                               "Use plan", repo, plan_id=planned["id"], work_item=planned["work_item"])
       self.assertEqual(dispatched["permissions"], "workspace-shell")
 
     # Session pool restricted to reviewer can still be overridden by explicit workspace-write.
@@ -336,30 +349,31 @@ class SubagentPermissionTests(unittest.TestCase):
       self.assertEqual(overridden["permissions"], "workspace-write")
 
   def test_resume_inherits_overridden_permissions_and_guards_workspace_switch(self) -> None:
+    repo = self._checkout()
+    wt_dir = self._resumable_checkout(repo)
     with patch("service.catalog", return_value=self.catalog), \
          patch("service.quota", return_value={"status": "unknown"}), \
          patch("credentials.environment", return_value={}), \
          patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):
       first = service.run("s", "company-reviewer", "deepseek-flash", "low", "Edit", "Done", "Why",
-                          str(self.root), one_shot=True, permissions="workspace-write")
-      wt_dir = self.root / "wt-1"
-      wt_dir.mkdir()
-      st.update_job(first["id"], status="completed", thread_id="thr1", finished_at=time.time(), cwd=str(wt_dir))
+                          repo, one_shot=True, permissions="workspace-write")
+      st.update_job(first["id"], status="completed", thread_id="thr1", finished_at=time.time(),
+                    cwd=wt_dir, worktree=wt_dir)
 
       resumed_auto = service.run("s", "company-reviewer", "deepseek-flash", "low", "Continue", "Done", "Why",
-                                 str(self.root), one_shot=True, resume_job=first["id"], permissions="auto")
+                                 repo, one_shot=True, resume_job=first["id"], permissions="auto")
       self.assertEqual(st.job(resumed_auto["id"])["permissions"], "workspace-write")
       st.update_job(resumed_auto["id"], status="completed", finished_at=time.time())
 
       upgraded = service.run("s", "company-reviewer", "deepseek-flash", "low", "Run check", "Done", "Why",
-                             str(self.root), one_shot=True, resume_job=resumed_auto["id"],
+                             repo, one_shot=True, resume_job=resumed_auto["id"],
                              permissions="workspace-shell")
       self.assertEqual(st.job(upgraded["id"])["permissions"], "workspace-shell")
       st.update_job(upgraded["id"], status="completed", finished_at=time.time())
 
       with self.assertRaisesRegex(ValueError, "read-only source cwd and an isolated worktree"):
         service.run("s", "company-reviewer", "deepseek-flash", "low", "Downgrade", "Done", "Why",
-                    str(self.root), one_shot=True, resume_job=upgraded["id"], permissions="read-only")
+                    repo, one_shot=True, resume_job=upgraded["id"], permissions="read-only")
 
       ro_first = service.run("s", "company-reviewer", "deepseek-flash", "low", "Read", "Done", "Why",
                              str(self.root), one_shot=True, permissions="read-only")
@@ -561,6 +575,8 @@ class SubagentPermissionTests(unittest.TestCase):
       self.assertIn("WRITABLE SHARED ROOTS", pkt)
 
     # Auto planning + service.run + resume upgrade on Codex.
+    repo = self._checkout()
+    wt_dir = self._resumable_checkout(repo)
     codex_models = {"models": [{"model": "gpt-6.1-sol", "supportedReasoningEfforts": [
       {"reasoningEffort": "medium"}, {"reasoningEffort": "high"}]}]}
     service.control("s-net", "on", strategy="preserve-claude")
@@ -572,7 +588,7 @@ class SubagentPermissionTests(unittest.TestCase):
          patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())):
       planned = optimizer.plan(
         "s-net", work_item="sync-gitlab", permissions="network-shell",
-        writable_roots=[str(shared)], network_access=True, cwd=str(self.root),
+        writable_roots=[str(shared)], network_access=True, cwd=repo,
         task_profile={"kind": "implementation", "scope": "bounded", "uncertainty": "medium",
                       "risk": "medium", "validation": "tests"},
       )
@@ -583,18 +599,19 @@ class SubagentPermissionTests(unittest.TestCase):
 
       dispatched = service.run(
         "s-net", "auto", "auto", "auto", "Write shared file", "Verified", "Need shared write",
-        str(self.root), permissions="network-shell", writable_roots=[str(shared)],
+        repo, permissions="network-shell", writable_roots=[str(shared)],
         network_access=True, output_files=[str(shared / "artifact.json")],
         task_profile={"kind": "implementation", "scope": "bounded", "uncertainty": "medium",
                       "risk": "medium", "validation": "tests"},
       )
       self.assertEqual(dispatched["permissions"], "network-shell")
       self.assertEqual(dispatched["writable_roots"], [str(shared)])
-      st.update_job(dispatched["id"], status="completed", thread_id="thr-up", finished_at=time.time())
+      st.update_job(dispatched["id"], status="completed", thread_id="thr-up", finished_at=time.time(),
+                    cwd=wt_dir, worktree=wt_dir)
 
       upgraded = service.run(
         "s-net", "codex-builder", "gpt-6.1-sol", "medium", "Push tag or run unrestricted", "Done",
-        "Parent grants full-access", str(self.root), resume_job=dispatched["id"], permissions="full-access",
+        "Parent grants full-access", repo, resume_job=dispatched["id"], permissions="full-access",
       )
       self.assertEqual(st.job(upgraded["id"])["execution_environment"]["profile"], "host")
 
@@ -623,8 +640,8 @@ class SubagentPermissionTests(unittest.TestCase):
 
   def test_validator_regression_edge_cases_for_v26_7(self) -> None:
     """Cover non-Codex output confinement, resume downgrades, explicit work_item, and plan binding."""
-    sub_cwd = (self.root / "work-cwd").resolve()
-    sub_cwd.mkdir()
+    sub_cwd = Path(self._checkout("work-cwd")).resolve()
+    wt_dir = self._resumable_checkout(str(sub_cwd))
     shared = (self.root / "shared-out").resolve()
     shared.mkdir()
     other = (self.root / "other-out").resolve()
@@ -660,7 +677,8 @@ class SubagentPermissionTests(unittest.TestCase):
         str(sub_cwd), one_shot=True, permissions="network-shell", network_access=True,
       )
       self.assertTrue(st.job(first["id"])["execution_environment"]["network_access"])
-      st.update_job(first["id"], status="completed", thread_id="thr-down", finished_at=time.time())
+      st.update_job(first["id"], status="completed", thread_id="thr-down", finished_at=time.time(),
+                    cwd=wt_dir, worktree=wt_dir)
 
       downgraded = service.run(
         "s-down", "codex-builder", "gpt-6.1-sol", "medium", "Local tests", "Pass", "Drop net",

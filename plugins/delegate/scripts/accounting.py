@@ -283,6 +283,7 @@ def report(task: dict[str, Any]) -> dict[str, Any]:
     else:
       groups.setdefault(job["provider_name"] + ":" + job["model"], []).append(usage)
     children.append({"id": job_id, "status": job["status"], "review": job.get("review"),
+                     "subject_verdict": job.get("subject_verdict"), "subject_evidence": str(job.get("subject_evidence") or "")[:1000],
                      "work_item": job.get("work_item", "main"), "model": job["model"], "effort": job["effort"],
                      "complexity": job.get("complexity", task["complexity"]),
                      "category": job.get("category", task["category"]), **at.describe(job)})
@@ -336,12 +337,17 @@ def calibrate_locked(task: dict[str, Any]) -> None:
   for job_id in task["jobs"]:
     job = st.job(job_id)
     usage = job_usage(job)
-    failed = job["status"] in {"failed", "timed_out", "cancelled"} or job.get("review") in {"needs-work", "blocked"}
+    model_attempted = at.model_attempted(job)
+    failed = job["status"] in {"failed", "timed_out", "cancelled"}
+    ambiguous = not failed and at.ambiguous_review(job)
+    accepted = model_attempted and job["status"] == "completed" and not job.get("error") and job.get("review") == "accepted"
+    quality_known = model_attempted and (accepted or failed or (
+      not ambiguous and job.get("review") in {"needs-work", "blocked"}))
     rows.append({"agent": job["agent"], "model": job["model"], "effort": job["effort"],
                  "category": job.get("category", task["category"]), "complexity": job.get("complexity", task["complexity"]),
                  "tokens": totals([usage])["processed_tokens"] if usage else None,
-                 "accepted": job.get("review") == "accepted",
-                 "quality_known": failed or job.get("review") == "accepted", "model_attempted": at.model_attempted(job)})
+                 "accepted": accepted, "quality_known": quality_known, "model_attempted": model_attempted,
+                 "review_ambiguous": ambiguous})
   history = st.read("optimization-samples.json", {})
   model_attempts = sum(row["model_attempted"] for row in rows)
   history[task["id"]] = {"category": task["category"], "complexity": task["complexity"], "rows": rows,

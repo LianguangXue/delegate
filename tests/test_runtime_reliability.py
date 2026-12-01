@@ -161,6 +161,99 @@ class ReliabilityTests(unittest.TestCase):
     self.assertEqual(st.job("jfixture")["worker_wait"]["inference_calls"], 0)
     waiter.close()
 
+  def test_checkpoint_and_progress_survive_multiple_waits(self) -> None:
+    base = Path(self.job["cwd"])
+    self.job["output_files"] = ["partial.bin"]
+    (base / "partial.bin").write_bytes(b"stage one")
+    (base / "progress.json").write_text('{"completed": 2, "total": 4, "private": "do not copy"}')
+    waiter = worker_wait.Waiter(self.job)
+    message = {"id": 1, "params": {"arguments": {"path": "missing", "checkpoint_note": "Resume at item three",
+               "checkpoint_file": "partial.bin", "progress_file": "progress.json"}}}
+    waiter.start(message)
+    waiter.close()
+    first = st.job("jfixture")
+    self.assertEqual(first["worker_wait"]["state"], "stopped")
+    self.assertEqual(first["computation_progress"]["completed"], 2)
+    self.assertNotIn("private", first["computation_progress"])
+    saved = first["wait_checkpoint"]["artifact"]
+    (base / "partial.bin").write_bytes(b"later output")
+    self.assertEqual(Path(saved["saved_path"]).read_bytes(), b"stage one")
+    st.update_job("jfixture", worker_wait_total_seconds=17)
+    (base / "ready").touch()
+    waiter.start({"id": 2, "params": {"arguments": {"path": "ready"}}})
+    waiter.thread.join(timeout=4)
+    second = st.job("jfixture")
+    self.assertGreaterEqual(second["worker_wait_total_seconds"], 17)
+    self.assertEqual(second["wait_checkpoint"], first["wait_checkpoint"])
+    self.assertEqual(second["last_wait_artifact"], saved)
+    self.assertEqual(second["computation_progress"], first["computation_progress"])
+    self.assertNotIn("evidence_checkpoint", second)
+    with patch("storage.update_job", side_effect=OSError("fixture interrupted publication")):
+      with self.assertRaisesRegex(OSError, "interrupted publication"):
+        waiter.start(message)
+    self.assertEqual(st.job("jfixture")["last_wait_artifact"], saved)
+    self.assertEqual(Path(saved["saved_path"]).read_bytes(), b"stage one")
+
+  def test_progress_manifest_supplies_a_durable_checkpoint_for_headless_workers(self) -> None:
+    root = Path(self.job["cwd"])
+    manifest = root / "progress.json"
+    descriptor = {"completed": 2, "total": 5, "checkpoint_file": "stage.dat",
+                  "checkpoint_note": "Resume at shard 3"}
+    manifest.write_text(json.dumps(descriptor))
+    (root/"stage.dat").write_bytes(b"old")
+    job = {**self.job, "progress_file": "progress.json", "output_files": ["progress.json", "stage.dat"],
+           "provider": {"kind": "anthropic"}, "role": {"workspace":"worktree"}}
+    job["_progress_before_launch"] = worker_wait.read_progress(root, "progress.json")
+    monitor = worker_wait.ProgressMonitor(job)
+    monitor.sample()
+    self.assertEqual(st.job("jfixture")["computation_progress"]["status"], "preexisting")
+    self.assertNotIn("last_wait_artifact", st.job("jfixture"))
+    (root/"stage.dat").write_bytes(b"current")
+    manifest.write_text(json.dumps({**descriptor, "completed": 3, "checkpoint_note": "Resume at shard 4"}))
+    monitor.sample(force=True)
+    current = st.job("jfixture")
+    self.assertEqual(current["progress_checkpoint"]["note"], "Resume at shard 4")
+    self.assertNotIn("worker_wait_total_seconds", current)
+    saved = current["last_wait_artifact"]
+    (root/"stage.dat").write_bytes(b"not committed to the progress manifest yet")
+    worker_wait.ProgressMonitor(job).sample(force=True)
+    self.assertEqual(st.job("jfixture")["last_wait_artifact"], saved)
+    self.assertEqual(Path(saved["saved_path"]).read_bytes(), b"current")
+    manifest.write_text("unfinished")
+    monitor.sample(force=True)
+    self.assertEqual(st.job("jfixture")["progress_checkpoint"]["completed"], 3)
+    self.assertIn("progress.json", worker.environment_brief(job))
+
+  def test_manifest_and_native_wait_checkpoints_retain_independent_artifacts(self) -> None:
+    base = Path(self.job["cwd"])
+    job = {**self.job, "output_files": ["stage.bin"], "progress_file": "progress.json"}
+    (base/"stage.bin").write_bytes(b"at wait start")
+    (base/"ready").touch()
+    waiter = worker_wait.Waiter(job)
+    waiter.start({"id": 1, "params": {"arguments": {"path":"ready", "checkpoint_file":"stage.bin"}}})
+    waiter.close()
+    monitor = worker_wait.ProgressMonitor(job)
+    for i in (1, 2):
+      (base/"stage.bin").write_bytes(bytes([i]))
+      (base/"progress.json").write_text(json.dumps({"completed":i, "total":3, "checkpoint_file":"stage.bin"}))
+      monitor.sample(force=True)
+    current = st.job("jfixture")
+    self.assertEqual(Path(current["wait_checkpoint"]["artifact"]["saved_path"]).read_bytes(), b"at wait start")
+    self.assertEqual(Path(current["progress_checkpoint"]["artifact"]["saved_path"]).read_bytes(), bytes([2]))
+
+  def test_checkpoint_blocks_undeclared_files_and_symlinks(self) -> None:
+    base = Path(self.job["cwd"])
+    waiter = worker_wait.Waiter(self.job)
+    args = {"path": "done", "checkpoint_file": "private.txt"}
+    with self.assertRaisesRegex(ValueError, "declared output"):
+      waiter.start({"id": 1, "params": {"arguments": args}})
+    self.job["output_files"] = ["private.txt"]
+    (base / "private.txt").symlink_to(self.root / "outside.txt")
+    with self.assertRaises((ValueError, OSError)):
+      waiter.start({"id": 1, "params": {"arguments": args}})
+    self.assertIsNone(st.job("jfixture").get("wait_checkpoint"))
+    self.assertEqual(worker_wait.read_progress(base, "private.txt")["status"], "unreadable")
+
   def test_wait_cancellation_is_prompt_and_blocks_escape_and_unowned_pid(self) -> None:
     waiter = worker_wait.Waiter(self.job)
     for args in ({"path": "../../outside"}, {"pid": os.getpid()}, {"path": ".", "pid": 1}):

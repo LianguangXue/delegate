@@ -25,14 +25,18 @@ def _sync(session_id: str, scope: str = "") -> dict[str, Any]:
     for jid in selected[-100:]:
       safe_jid = st.key(jid)
       j = st.job(safe_jid)
+      archive = j.get("cli_session") or j.get("codex_session") or {}
+      archive = archive if isinstance(archive, dict) else {}
       jobs.append({k: j.get(k) for k in ("id", "task_id", "work_item", "status", "model", "effort", "permissions",
         "failure_kind", "review", "review_evidence", "collected_at", "source_cwd", "cwd", "base_commit", "resume_job",
         "git_commit")}
+        | ({"subject_verdict": j["subject_verdict"], "subject_evidence": str(j.get("subject_evidence") or "")[:1000]}
+           if "subject_verdict" in j else {})
         | {"record_path": str(st.root() / ("job-" + safe_jid + ".json")),
            "review_evidence": str(j.get("review_evidence") or "")[:1000],
            "acceptance": str(j.get("acceptance", ""))[:500],
            "error": str(j.get("error") or "")[:1000],
-           "conversation": {k:v for k,v in (j.get("cli_session") or j.get("codex_session") or {}).items()
+           "conversation": {k:v for k,v in archive.items()
                             if k in {"status", "archive_path", "recoverable"}},
            "execution_terminal": j["status"] not in ACTIVE})
     source = hashlib.sha256((str(st.root().resolve()) + ":" + safe_sid + (":" + scope if scope else "")).encode()).hexdigest()

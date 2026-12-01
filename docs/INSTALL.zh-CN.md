@@ -1,6 +1,6 @@
 # 快速安装：Claude Code、Codex、Antigravity、DeepSeek Harness
 
-当前实现：delegate 0.28.1；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
+当前实现：delegate 0.29.1；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
 只安装你需要的入口即可，不必装齐所有模型。Python 核心无需第三方包。
 本文不包含或要求上传任何 API Key。
 
@@ -167,9 +167,7 @@ python3 scripts/install-hosts.py antigravity
 `claude-reviewer` / `claude-builder`）子 agent；若当前会话尚未加载 MCP，可直接使用
 `delegate-agent call antigravity` 配合相同 `session_id` 调用。
 
-agy 作为 MCP 宿主可以发起委派。反向使用 `agy -p` 作为第三方 agent 的 worker
-取决于 Google 的账号与方案。Google 的个人订阅目前不支持这种封装，第三方 Gemini
-集成请使用官方支持的 API。见 [Antigravity FAQ](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-in-third-party-coding-agents-or-automate-account-switching)。
+agy 作为 MCP 宿主可以发起委派，也可以由 Delegate 调用官方原版 CLI 的 `agy -p` 执行子任务。使用原生 CLI 已登录的账号。建议先启用限定为只读文案和独立方案复核的自动角色，按实际质量和额度决定是否扩用。[AGY 推荐配置](ANTIGRAVITY.zh-CN.md) · [Google Antigravity 额外服务条款 §6](https://antigravity.google/terms)。
 
 ## 3. 可选：安装 am
 

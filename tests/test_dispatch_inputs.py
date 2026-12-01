@@ -238,6 +238,46 @@ class DraftWorkspaceTests(unittest.TestCase):
     self.assertEqual(target_cwd.name, "doc")
     self.assertEqual((target_cwd / "*.md").read_text(), "literal wildcard filename\n")
 
+  def test_commit_admission_projects_only_selected_ignore_rules(self) -> None:
+    path = "cache/new.md"
+    rules = self.repo / ".gitignore"
+    rules.write_text("*.tmp\n")
+    (self.repo / "draft.md").write_text("draft\n")
+    index = self.repo / ".git" / "index"
+    before = index.read_bytes(), index.stat().st_mtime_ns
+    with self.assertRaisesRegex(ValueError, "ignores declared commit_paths"):
+      workspaces.preflight_source(str(self.repo), ["draft.md"], commit_paths=[path])
+    workspaces.preflight_source(str(self.repo), [".gitignore"], commit_paths=[path])
+    workspaces.preflight_source(str(self.repo), required_files=[".gitignore"],
+                                snapshot_required_files=True, commit_paths=[path])
+    rules.unlink()
+    workspaces.preflight_source(str(self.repo), [".gitignore"], commit_paths=[path])
+    self.assertEqual((index.read_bytes(), index.stat().st_mtime_ns), before)
+
+  def test_commit_admission_uses_nested_draft_and_shared_excludes(self) -> None:
+    doc = self.repo / "doc"
+    doc.mkdir()
+    (doc / ".gitignore").write_text("/draft/\n")
+    (self.repo / ".git" / "info" / "exclude").write_text("/external/\n")
+    excludes = self.root / "global-ignore"
+    excludes.write_text("/configured/\n")
+    self.git("config", "core.excludesFile", str(excludes))
+    for path in ("doc/draft/new.md", "external/new.md", "configured/new.md"):
+      with self.subTest(path=path), self.assertRaisesRegex(ValueError, "ignores declared commit_paths"):
+        workspaces.preflight_source(str(doc), required_files=[".gitignore"],
+                                    snapshot_required_files=True, commit_paths=[path])
+
+  def test_source_index_tracking_does_not_override_worktree_head_ignores(self) -> None:
+    (self.repo / ".gitignore").write_text("")
+    cache = self.repo / "cache"
+    cache.mkdir()
+    (cache / "new.md").write_text("staged only\n")
+    self.git("add", "cache/new.md")
+    (self.repo / ".gitignore").write_text("cache/\n")
+    with self.assertRaisesRegex(ValueError, "ignores declared commit_paths"):
+      workspaces.preflight_source(str(self.repo), ["cache/new.md"], commit_paths=["cache/new.md"])
+    self.assertEqual(self.git("diff", "--cached", "--name-only"), "cache/new.md")
+
 
 if __name__ == "__main__":
   unittest.main()

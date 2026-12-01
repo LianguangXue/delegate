@@ -1,4 +1,4 @@
-# 当前 CLI、脏仓库与完整结果（0.23）
+# 当前 CLI、脏仓库与完整结果
 
 当已连接 MCP 太旧时，可以继续使用同一个 session_id，通过当前 CLI 调用新功能。
 不用把任务复制到 scratch repo，也不用更换 work_item 绕开已有任务状态。
@@ -74,7 +74,7 @@ builder。确实修改源码时才明确选择所需草稿；不要为了分发�
 ## 完整报告：一条命令，不读私有 job JSON
 
 ```sh
-delegate-agent result JOB --session-id SID --output /tmp/review.md
+delegate-agent result JOB --session-id SID --output /mnt/gpfs/home/ericx/temp/review.md
 ```
 
 完整终态文本写入 UTF-8 文件，返回路径、字符数、SHA-256 和收取状态，不回显整份报告。

@@ -70,13 +70,16 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
       break
     offset = max(offset, hi)
   result = {k: job[k] for k in ("id", "session_id", "status", "agent", "provider_name", "model", "effort", "review",
-    "codex_session", "cli_session") if k in job}
+    "subject_verdict", "codex_session", "cli_session") if k in job}
   result.update(result_view="receipt", result_text_included=False, result_unchanged=unchanged,
     result_total_chars=len(text), result_sha256=digest, result_delivery_complete=complete,
     next_result_call=next_call(job, offset if offset < len(text) else 0, digest) if not complete else None,
     full_result_call={"name": "delegate_job", "arguments": {"session_id": job["session_id"], "job_id": job["id"], "action": "result", "result_view": "file"}},
     reread_result_call=next_call(job, 0, digest), job_runtime_version=runtime_image.job_version(job),
     server_runtime_version=runtime_image.VERSION, record_path=str(st.root() / ("job-" + job["id"] + ".json")))
+  if job.get("subject_evidence"):
+    result["subject_evidence"] = str(job["subject_evidence"])[:1024]
+    result["subject_evidence_truncated"] = len(str(job["subject_evidence"])) > 1024
   if job.get("review_evidence"):
     evidence = str(job["review_evidence"])
     result.update(review_evidence=evidence[:1024], review_evidence_truncated=len(evidence) > 1024)
@@ -102,7 +105,7 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
 
 def compact(value: dict[str, Any]) -> dict[str, Any]:
   """Keep identity/recovery metadata when a detailed record leaves no room for text."""
-  fields = {"id", "session_id", "status", "agent", "provider_name", "model", "effort", "review",
+  fields = {"id", "session_id", "status", "agent", "provider_name", "model", "effort", "review", "subject_verdict",
             "record_path", "background", "await_completion", "completion_mode", "job_runtime_version", "server_runtime_version"}
   result = {}
   shortened = []

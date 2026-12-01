@@ -1,0 +1,31 @@
+# Antigravity 子代理配置
+
+2026-12-01 核对。Google 额外条款第 6 条及 FAQ 明确允许其他 harness 通过受支持的原生接口调用未经修改的 Antigravity，包括 `agy -p`。Delegate 让原生 CLI 完成整个子任务并返回结果。凭证留在官方运行时。直接使用 Antigravity 凭证接原始推理端点、将其用作裸模型代理、多人池化或转售个人权益，仍在条款禁止范围内。企业账号另受管理员接受的条款约束。[Google 额外服务条款](https://antigravity.google/terms) · [Google FAQ](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-from-another-harness-or-share-accounts)
+
+## 建议从只读开始
+
+先用 `agy models` 确认可用模型，再设置角色。Gemini 4 Hydrogen 是轻量档，适合边界清晰的维护、整理和文案。Carbon Medium 适合一般文案与方案复核，Neon High 留给真正复杂的独立第二意见。Carbon 和 Neon 取决于账号方案。[Google 模型文档](https://antigravity.google/docs/models/)
+
+将下面的字段用于 `delegate_configure(section="agents", name="agy-advisor", value=...)`。新安装默认仍保留手动 AGY 角色。已有配置可保留自己的模型 allowlist，按实际目录调整下面的值。
+
+```json
+{
+  "enabled": true,
+  "automatic": true,
+  "automatic_workflows": ["copy-ux", "dual-plan"],
+  "models": ["gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-4-neon-high"],
+  "efforts": ["medium", "high"],
+  "default_model": "gemini-4-carbon-medium"
+}
+```
+
+只有这两个工作流且工作区为只读时，该角色才参加自动计划。Antigravity 宿主的自动计划会用其他后端提供互补视角。缺少原生可用模型目录时，规划和启动会跳过该账户。配额百分比未知时按未知处理。确认后回执的 `selection` 会解释实际选择。
+
+```sh
+delegate-agent ask auto "复核这段提示文案是否容易理解" --workflow copy-ux --operation read --files docs/subject.md
+delegate-agent ask agy "就下面的已知事实提出独立方案" --blind --model gemini-4-neon-high --effort high
+```
+
+写任务可显式选择 `agy-builder`，从 Hydrogen Medium、隔离 worktree 和最小写入范围开始。仓库测试、回放、合并前风险复核继续按任务能力选 Codex 或原配置中的后端。有价值的评审发现应记录为报告 `accepted`，再单独写 `subject_verdict`。
+
+状态保留原生 AGY 用量。输入与缓存重叠口径不明确时，常规用量及 AM 覆盖率保留未知。用 AM「最近 7 天」对照已验收工作项数、非缓存用量和耗时，按相近风险和任务类型比较。

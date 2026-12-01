@@ -96,35 +96,23 @@ def _validate_advisory_args(
   return norm
 
 
-def _is_gate_review_job(rec: dict[str, Any]) -> bool:
-  """Return True only when a job record represents a gate or read-only review attempt."""
-  if rec.get("review_gate") or rec.get("workflow") == "gate-review":
-    return True
-  workspace = (rec.get("role") or {}).get("workspace")
-  return workspace != "worktree" and not str(rec.get("agent", "")).endswith("-builder")
-
-
 def _review_rounds(session_id: str, work_item: str) -> int:
-  """Count completed needs-work gate-review rounds recorded on ``work_item`` in ``session_id``."""
+  """Count needs-work rounds for the still-open subject gate on this work item."""
   state = st.session(session_id)
   task = persistent_tasks.task_for(session_id) or (
     accounting.load(state["active_task"]) if state.get("active_task") else None
   )
   if not task:
     return 0
-  count = 0
+  jobs = []
   for jid in task.get("jobs", []):
     try:
       rec = st.job(jid)
     except ValueError:
       continue
-    if (
-      optimizer.matches_work_item(rec, work_item)
-      and rec.get("review") == "needs-work"
-      and _is_gate_review_job(rec)
-    ):
-      count += 1
-  return count
+    if optimizer.matches_work_item(rec, work_item):
+      jobs.append(rec)
+  return len(optimizer.open_gate_rounds(jobs))
 
 
 def _recommend_advisory(
@@ -232,11 +220,7 @@ def _catalog(provider_name: str, refresh: bool) -> dict[str, Any]:
     raw = agy_worker.catalog(provider, refresh=refresh)
     discovered = [m for m in raw.get("models", []) if isinstance(m, str) and m]
     allow_models = provider.get("models") or []
-    if allow_models:
-      filtered = [m for m in allow_models if not discovered or m in discovered]
-      models_list = filtered if filtered else list(allow_models)
-    else:
-      models_list = discovered
+    models_list = [m for m in discovered if not allow_models or m in allow_models]
     raw_efforts = [e for e in raw.get("efforts", _agy_efforts()) if isinstance(e, str) and e]
     allow_efforts = provider.get("efforts") or []
     if allow_efforts:
@@ -252,8 +236,8 @@ def _catalog(provider_name: str, refresh: bool) -> dict[str, Any]:
       if isinstance(mid, str) and mid in models_list:
         details.append({**item, "id": mid})
     eff_default = default_model or raw.get("default_model")
-    if eff_default and models_list and eff_default not in models_list:
-      eff_default = models_list[0]
+    if eff_default not in models_list:
+      eff_default = next(iter(models_list), None)
     return {
       "provider": provider_name,
       "provider_kind": "antigravity",
@@ -263,6 +247,7 @@ def _catalog(provider_name: str, refresh: bool) -> dict[str, Any]:
       "models": models_list,
       "efforts": efforts_list,
       "model_details": details,
+      "launch_available": raw.get("launch_available"),
       **({"default_model": eff_default} if eff_default else {}),
     }
   if provider["kind"] == "anthropic" and provider.get("models_url"):
@@ -400,6 +385,7 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
               "antigravity-host-v27-0",
               "claude-subagents-v27-0",
               "agy-worker-v28-0",
+              "review-subject-verdict", "cross-backend-ask-auto", "native-wait-checkpoints", "git-admission",
               "advisory-dispatch-v28-0",
             ],
             "identity": server_identity(),
@@ -509,12 +495,17 @@ def validate_config(cfg: dict[str, Any]) -> None:
         raise ValueError("Unsupported Claude CLI effort")
   if len(default_providers) > 1:
     raise ValueError("At most one enabled provider can set is_default")
+  workflow_names = set(_workflows()) - {"auto"}
   for name, agent in cfg["agents"].items():
     st.key(name)
     dispatch_policy.validate({"deny_models": agent.get("deny_models", [])})
     if set(agent) - {"provider", "enabled", "automatic", "workspace", "instructions", "models", "efforts",
-                     "execution_profiles", "gpu_devices", "deny_models", "permissions", "default_model"}:
+                     "execution_profiles", "gpu_devices", "deny_models", "permissions", "default_model", "automatic_workflows"}:
       raise ValueError("Unknown agent field")
+    workflows = agent.get("automatic_workflows")
+    if workflows is not None and (not isinstance(workflows, list) or not workflows or any(
+        not isinstance(w, str) or w not in workflow_names for w in workflows)):
+      raise ValueError("automatic_workflows must list explicit Delegate workflow names")
     if agent.get("provider") not in cfg["providers"]:
       raise ValueError("Unknown agent provider")
     if agent.get("workspace") not in {"read-only", "worktree"}:
@@ -585,6 +576,13 @@ def configure(section: str = "show", name: str = "", value: dict[str, Any] | Non
   return cfg
 
 
+def automatic_allowed(role: dict[str, Any], workflow: str, workspace: str) -> bool:
+  """Limit an opted-in role to its configured workflows and workspace when a scope is set."""
+  workflows = role.get("automatic_workflows")
+  return bool(role.get("enabled") and role.get("automatic") and
+    (workflows is None or (workflow in workflows and workspace == role["workspace"])))
+
+
 def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
            model: str, effort: str) -> None:
   """Require an explicit, supported model-effort pair for every task."""
@@ -592,6 +590,8 @@ def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
     if field in agent and selected not in agent[field]:
       raise ValueError("Choice is outside this agent's " + field + " allowlist")
   data = catalog(provider_name)
+  if provider["kind"] == "antigravity" and data.get("launch_available") is False:
+    raise ValueError("No eligible models confirmed by agy models; check the native CLI and refresh the catalog")
   if provider["kind"] == "codex":
     row = next((row for row in data["models"] if row.get("model") == model or row.get("id") == model), None)
     if row is None:
@@ -623,11 +623,12 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
     "task_id", "work_item", "plan_id", "complexity", "category", "permissions", "writable_roots",
     "workflow", "blind_context", "review_gate", "estimated_lines", "blind_context_warning",
     "created_at", "finished_at", "cwd", "source_cwd", "thread_id", "turn_id", "error", "result",
-    "usage", "usage_delta", "model_usage", "acceptance", "review", "review_evidence", "messages",
+    "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
     "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "allow_commit",
     "git_commit", "runtime_image", "timeout_warning", "workspace_setup", "recovery",
     "await_completion", "delivery_check", "execution_environment", "selection", "source_inputs",
-    "source_snapshot", "task_profile", "task_assessment",
+    "source_snapshot", "task_profile", "task_assessment", "worker_wait", "worker_wait_total_seconds",
+    "progress_file", "wait_checkpoint", "progress_checkpoint", "last_wait_artifact", "computation_progress",
   )
   output = {field: value[field] for field in fields if field in value and (field != "result" or result)}
   denials = value.get("permission_denials")
@@ -683,6 +684,13 @@ def check_quota(value: dict[str, Any], reserve: float) -> None:
       raise ValueError("Codex quota reserve reached; choose another allowed provider or wait for reset")
 
 
+def _progress_output(path: str, outputs: list[str] | None) -> tuple[str, list[str]]:
+  """Validate a computation manifest as an explicit cwd-relative worker output."""
+  name = drafts.validate([path])[0]
+  files = input_contract.normalize(outputs, "output_files")
+  return name, input_contract.normalize([*files, name], "output_files")
+
+
 def plan_task(
   session_id: str,
   work_item: str = "main",
@@ -706,6 +714,10 @@ def plan_task(
   blind_context: bool = False,
   review_gate: bool = False,
   estimated_lines: int | None = None,
+  requested_model: str = "auto",
+  requested_effort: str = "auto",
+  task_hint: str = "",
+  progress_file: str | None = None,
 ) -> dict[str, Any]:
   """Plan subtask routing and attach zero-token advisory dispatch guidance.
 
@@ -732,6 +744,10 @@ def plan_task(
     blind_context: Whether independent blind-context second opinion is requested.
     review_gate: Whether 2-tier BLOCKING/ADVISORY review gate is requested.
     estimated_lines: Optional estimated diff line count for inline break-even gating.
+    requested_model: Optional exact model constraint when choosing a role.
+    requested_effort: Optional exact effort constraint.
+    task_hint: Short task description for workflow and sensitive-scope assessment.
+    progress_file: Cwd-relative manifest monitored during execution.
 
   Returns:
     Planner decision dictionary enriched with zero-token ``advisory`` guidance.
@@ -740,6 +756,8 @@ def plan_task(
     ValueError: If planning or advisory arguments fail validation.
   """
   st.key(session_id)
+  if progress_file is not None:
+    progress_file, output_files = _progress_output(progress_file, output_files)
   norm_workflow = _validate_advisory_args(workflow, blind_context, review_gate, estimated_lines)
   if norm_workflow == "dual-plan":
     blind_context = True
@@ -770,6 +788,9 @@ def plan_task(
     "blind_context": blind_context,
     "review_gate": review_gate,
     "estimated_lines": estimated_lines,
+    "requested_model": requested_model,
+    "requested_effort": requested_effort,
+    "task_hint": task_hint,
   }
   for key, val in extra_candidates.items():
     if key in plan_params and plan_params[key].kind != inspect.Parameter.VAR_KEYWORD:
@@ -799,7 +820,7 @@ def plan_task(
     rec = {**rec, "blind_context": True}
   if review_gate:
     rec = {**rec, "review_gate": True}
-  enriched = {**decision, "advisory": rec}
+  enriched = {**decision, "advisory": rec, "progress_file": progress_file}
   plan_id = decision.get("id")
   if isinstance(plan_id, str) and (st.root() / ("plan-" + plan_id + ".json")).is_file():
     st.write("plan-" + plan_id + ".json", enriched)
@@ -821,7 +842,7 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
         permissions: str = "auto", writable_roots: list[str] | None = None,
         network_access: bool | None = None, workflow: str = "auto",
         blind_context: bool = False, review_gate: bool = False,
-        estimated_lines: int | None = None) -> dict[str, Any]:
+        estimated_lines: int | None = None, progress_file: str | None = None) -> dict[str, Any]:
   """Dispatch under the resume guard, then wait without blocking worker archival.
 
   Args:
@@ -867,6 +888,7 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
     blind_context: Enforce independent second opinion without parent drafts.
     review_gate: Enforce 2-tier BLOCKING vs ADVISORY review rubric.
     estimated_lines: Optional estimated diff line count.
+    progress_file: Optional cwd-relative output manifest for no-inference progress monitoring.
 
   Returns:
     Job receipt, planner decision, or collected result dictionary.
@@ -909,7 +931,7 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
           snapshot_required_files: bool | None = None, permissions: str = "auto",
           writable_roots: list[str] | None = None, network_access: bool | None = None,
           workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
-          estimated_lines: int | None = None) -> dict[str, Any]:
+          estimated_lines: int | None = None, progress_file: str | None = None) -> dict[str, Any]:
   """Start a delegated task via ``run()`` with optional workflow/blind/review-gate contracts.
 
   Args:
@@ -954,6 +976,7 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
     blind_context: Enforce independent second opinion without parent drafts.
     review_gate: Enforce 2-tier BLOCKING vs ADVISORY review rubric.
     estimated_lines: Optional estimated diff line count.
+    progress_file: Optional cwd-relative output manifest for no-inference progress monitoring.
 
   Returns:
     Job receipt, planner decision, or collected result dictionary.
@@ -979,7 +1002,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         permissions: str = "auto", writable_roots: list[str] | None = None,
         network_access: bool | None = None, workflow: str = "auto",
         blind_context: bool = False, review_gate: bool = False,
-        estimated_lines: int | None = None) -> dict[str, Any]:
+        estimated_lines: int | None = None, progress_file: str | None = None) -> dict[str, Any]:
   """Validate authorization and selection, then start a detached bounded worker."""
   st.key(session_id)
   workflow = _validate_advisory_args(workflow, blind_context, review_gate, estimated_lines)
@@ -1063,6 +1086,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       raise ValueError("Resume cannot change source_inputs_base")
     if snapshot_required_files is not None and snapshot_required_files != previous.get("snapshot_required_files", False):
       raise ValueError("Resume cannot replace its input snapshot")
+  if progress_file is None:
+    progress_file = (previous or {}).get("progress_file")
   source_inputs_base = source_inputs_base or (previous or {}).get("source_inputs_base", "repo")
   snapshot_required_files = snapshot_required_files if snapshot_required_files is not None else (previous or {}).get("snapshot_required_files", False)
   if snapshot_required_files and not required_files:
@@ -1089,6 +1114,15 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   capabilities.normalize(requirements)
   capabilities.validate_profile(execution_profile)
   selection_plan = st.read("plan-" + st.key(plan_id) + ".json", {}) if plan_id else {}
+  planned_progress = selection_plan.get("progress_file")
+  if progress_file is None:
+    progress_file = planned_progress
+  if progress_file is not None:
+    progress_file, output_files = _progress_output(progress_file, output_files if output_declared else
+                                                  selection_plan.get("output_files", output_files))
+    if plan_id and planned_progress != progress_file:
+      raise ValueError("progress_file differs from its plan; obtain a fresh plan")
+    output_declared = True
   if not previous and not permissions_explicit and agent != "auto" and "permissions" in selection_plan:
     permissions = selection_plan["permissions"]
   if not previous and not roots_declared and "writable_roots" in selection_plan:
@@ -1101,11 +1135,12 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     operation = "write"
   if complexity and complexity not in {"trivial", "simple", "standard", "complex"}:
     raise ValueError("Invalid complexity")
-  if agent == "auto":
+  automatic = agent == "auto"
+  if automatic:
     if (input_paths or snapshot_required_files) and operation != "write":
       raise ValueError("source_inputs requires operation='write' for automatic builder selection")
-    if model != "auto" or effort != "auto" or plan_id:
-      raise ValueError("Automatic selection uses agent/model/effort=auto without a preselected plan")
+    if plan_id:
+      raise ValueError("Automatic agent selection cannot reuse a preselected plan")
     if st.session(session_id)["mode"] != "auto":
       raise ValueError("Automatic selection requires session opt-in; use explicit role/model for a one-shot request")
     if complexity and complexity not in {"trivial", "simple", "standard", "complex"}:
@@ -1128,7 +1163,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       required_files=required_files, output_files=output_files, escalate=escalate,
       permissions=permissions, writable_roots=norm_roots, network_access=net_req,
       workflow=workflow, blind_context=blind_context, review_gate=review_gate,
-      estimated_lines=estimated_lines,
+      estimated_lines=estimated_lines, requested_model=model, requested_effort=effort,
+      task_hint=task, progress_file=progress_file,
     )
     if decision["action"] != "delegate":
       return decision
@@ -1167,8 +1203,12 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   runtime.validate(timeout_seconds, cfg["max_timeout_seconds"])
 
   def authorize(state: dict[str, Any]) -> None:
-    if not one_shot and (state["mode"] != "auto" or not role["automatic"]):
-      raise ValueError("Delegation is off/manual or this role is manual-only; explicit one-shot request required")
+    if automatic or not one_shot:
+      current_role = st.config()["agents"].get(agent, {})
+      if state["mode"] != "auto" or not current_role.get("automatic"):
+        raise ValueError("Delegation is off/manual or this role is manual-only; explicit one-shot request required")
+      if not automatic_allowed(current_role, workflow, role["workspace"]):
+        raise ValueError("Automatic role is outside its configured workflow/workspace scope")
     if state["agents"] is not None and agent not in state["agents"]:
       raise ValueError("Agent is outside this session's allowed pool")
     if launch and agent not in launch["authorized_agents"]:
@@ -1241,7 +1281,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   )
   if not previous and role["workspace"] == "worktree":
     workspaces.preflight_source(
-      str(workdir), input_paths, source_inputs_base, required_files, bool(snapshot_required_files)
+      str(workdir), input_paths, source_inputs_base, required_files, bool(snapshot_required_files), commit_paths,
     )
   if previous:
     old = capabilities.from_job(previous)
@@ -1254,7 +1294,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       raise ValueError("Resume cannot change execution profile/resource requirements; create a new task with explicit handoff")
   if model_cooldown(provider_name, model):
     raise ValueError("Model is temporarily at capacity; wait for the 60-second cooldown or choose another allowed model")
-  selection = None
+  selection = selection_plan.get("route_comparison") or None
   if model == "auto" or effort == "auto":
     requested = {"model": model, "effort": effort}
     model, effort = optimizer.role_pair(role, provider, catalog(provider_name), model, effort,
@@ -1294,6 +1334,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       raise ValueError("Role changed; create a new task with explicit handoff")
     if str(workdir) != previous["source_cwd"]:
       raise ValueError("Resume cwd must match original source_cwd")
+    if role["workspace"] == "worktree":
+      workspaces.preflight_resume(previous["cwd"], previous.get("worktree"), commit_paths or [])
     # A manual cleanup can orphan an older attempt no longer in active.json.
     # The per-thread guard spans this check and registration of the new job.
     siblings = []
@@ -1316,12 +1358,15 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   classification = st.read("plan-" + st.key(plan_id) + ".json", {}) if plan_id else {}
   job_complexity = complexity or classification.get("complexity") or (previous or {}).get("complexity") or parent_task["complexity"]
   job_category = category or classification.get("category") or (previous or {}).get("category") or parent_task["category"]
+  if not classification and not previous and not category and job_category == "general":
+    job_category = (task_profile or {}).get("kind") or (workflow if workflow != "auto" else "general")
   if previous and workflow == "auto" and previous.get("workflow"):
     workflow = previous["workflow"]
   value = {"execution_environment": execution, "runtime_image": image, "inference_state": "not_started",
            "worker_wait_supported": previous.get("worker_wait_supported", False) if previous else True,
+           "worker_wait_checkpoint_supported": previous.get("worker_wait_checkpoint_supported", False) if previous else True,
            "delegate_version": runtime_image.VERSION, "required_files": required_files, "output_files": output_files,
-           "input_access": access, "permissions": resolved_permissions, "writable_roots": norm_roots,
+           "progress_file": progress_file, "input_access": access, "permissions": resolved_permissions, "writable_roots": norm_roots,
            "workflow": workflow, "blind_context": blind_context, "review_gate": review_gate,
            **({"estimated_lines": estimated_lines} if estimated_lines is not None else {}),
            **({"blind_context_warning": blind_warning} if blind_warning else {}),
@@ -1381,7 +1426,7 @@ def _compact_job_item(value: dict[str, Any]) -> dict[str, Any]:
     k: value[k]
     for k in (
       "id", "session_id", "task_id", "work_item", "status", "agent",
-      "provider_name", "model", "effort", "permissions", "review",
+      "provider_name", "model", "effort", "permissions", "review", "subject_verdict",
       "collected_at", "created_at", "finished_at",
     )
     if k in value
@@ -1398,8 +1443,12 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
          wait_seconds: int = 0, verdict: str = "", evidence: str = "", detail: bool = False,
          timeout_seconds: int | None = None, extend_seconds: int | None = None,
          result_offset: int = 0, result_limit: int = result_delivery.DEFAULT_LIMIT,
-         result_sha256: str = "", result_view: str = "auto") -> Any:
+         result_sha256: str = "", result_view: str = "auto", subject_verdict: str | None = None, subject_evidence: str = "") -> Any:
   """List, inspect, interrupt, steer, or record parent verification of a task."""
+  if not isinstance(subject_evidence, str) or (subject_evidence and subject_verdict is None):
+    raise ValueError("subject_evidence requires an explicit subject_verdict")
+  if subject_verdict is not None and (action != "verify" or subject_verdict not in at.SUBJECT_VERDICTS):
+    raise ValueError("subject_verdict is only for verify and must be passed, needs-work, or blocked")
   state = st.session(session_id)
   if action == "list":
     reconciled = [reconcile(j) for j in state["jobs"][-50:]]
@@ -1540,5 +1589,21 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
   if action == "verify":
     if value["status"] in ACTIVE or verdict not in {"accepted", "needs-work", "blocked"} or not evidence.strip():
       raise ValueError("Verify requires a finished job, verdict, and concrete evidence")
-    return result_delivery.receipt(st.update_job(job_id, review=verdict, review_evidence=evidence))
+    with st.locked():
+      value = st.job(job_id)
+      if (verdict == "accepted" or subject_verdict == "passed") and (
+          value["status"] != "completed" or value.get("error")):
+        raise ValueError("Only successfully completed jobs can supply an accepted report or passing subject")
+      if subject_verdict is not None:
+        value["subject_evidence"] = (subject_evidence.strip() or evidence)[:4000]
+      elif value.get("subject_verdict") and "subject_evidence" not in value:
+        value["subject_evidence"] = str(value.get("review_evidence") or "")[:4000]
+      value.update(review=verdict, review_evidence=evidence,
+                   subject_verdict=subject_verdict if subject_verdict is not None else value.get("subject_verdict"))
+      st.write("job-" + st.key(job_id) + ".json", value)
+      if value.get("task_id"):
+        ledger = st.read("task-" + st.key(value["task_id"]) + ".json", {})
+        if ledger.get("status") == "closed" and ledger.get("session_id") == session_id and job_id in ledger.get("jobs", []):
+          accounting.calibrate_locked(ledger)
+    return result_delivery.receipt(value)
   raise ValueError("Unknown job action")

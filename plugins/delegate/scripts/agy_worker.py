@@ -17,6 +17,7 @@ import diagnostics
 from lifecycle import identity, stop_owned
 import runtime
 import storage as st
+import worker_wait
 
 DEFAULT_EFFORTS: list[str] = ["low", "medium", "high", "xhigh", "max"]
 DEFAULT_MODELS: list[str] = [
@@ -210,10 +211,12 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
 
   if not refresh:
     mem_hit = _MEMORY_CACHE.get(mem_key)
-    if mem_hit and 0 <= now - float(mem_hit.get("observed_at", 0)) < ttl:
+    if mem_hit and "launch_available" in mem_hit and 0 <= now - float(mem_hit.get("observed_at", 0)) < (
+        ttl if mem_hit["launch_available"] else 30):
       return copy.deepcopy(mem_hit)
     disk_hit = st.read(disk_name)
-    if isinstance(disk_hit, dict) and 0 <= now - float(disk_hit.get("observed_at", 0)) < ttl:
+    if isinstance(disk_hit, dict) and "launch_available" in disk_hit and 0 <= now - float(disk_hit.get("observed_at", 0)) < (
+        ttl if disk_hit["launch_available"] else 30):
       _MEMORY_CACHE[mem_key] = copy.deepcopy(disk_hit)
       return copy.deepcopy(disk_hit)
 
@@ -241,7 +244,7 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
     discovered_ids = [row["id"] for row in discovered]
     if allowlist:
       filtered = [m for m in discovered_ids if m in allowlist]
-      models_list = filtered if filtered else list(allowlist)
+      models_list = filtered
       source = "agy models (filtered by allowlist)" if filtered else "configured allowlist; no overlap with agy models"
     else:
       models_list = discovered_ids
@@ -259,10 +262,11 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
   if isinstance(configured_default, str) and configured_default.strip():
     default_model = configured_default.strip()
     if default_model not in models_list:
-      models_list = [default_model, *models_list]
+      default_model = next(iter(models_list), None)
   else:
     default_model = models_list[0] if models_list else None
 
+  launch_available = bool(discovered and models_list)
   model_details = [
     {"id": mid, "label": label_map.get(mid, mid), "effort": {"supported_levels": list(efforts)}}
     for mid in models_list
@@ -274,6 +278,7 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
     "default_model": default_model,
     "model_details": model_details,
     "source": source,
+    "launch_available": launch_available,
     "observed_at": time.time(),
   }
   try:
@@ -526,8 +531,11 @@ def parse_output(
   parsed = _extract_json_dict(raw_stdout)
   if parsed is not None:
     safe = _redact_data(parsed, env, secret_values)
-    if safe.get("is_error") is True:
-      err = safe.get("error") or safe.get("error_message") or safe.get("result") or "unknown Antigravity error"
+    status = safe.get("status")
+    reason = safe.get("finished_reason")
+    if (safe.get("is_error") is True or (isinstance(status, str) and status.upper() != "SUCCESS")
+        or reason in ("print_timeout", "error", "interrupted")):
+      err = safe.get("error") or safe.get("error_message") or reason or status or "unknown Antigravity error"
       raise RuntimeError("Antigravity worker error: " + str(err)[:4000])
     text_val: Any = ""
     for field in ("result", "response", "output", "text"):
@@ -536,6 +544,16 @@ def parse_output(
         break
     result_str = text_val if isinstance(text_val, str) else json.dumps(text_val, ensure_ascii=False)
     usage = _normalize_usage(safe.get("usage"))
+    # Native examples show both input conventions. Preserve the original
+    # counters, but only publish a split when cache is zero or cannot be
+    # included in the input count. AM and calibration share this contract.
+    native_usage = dict(usage) if "cache_read_tokens" in usage else {}
+    if native_usage:
+      cached, inputs = native_usage.get("cache_read_tokens"), native_usage.get("input_tokens")
+      if type(cached) is not int or type(inputs) is not int or cached < 0 or inputs < 0 or 0 < cached <= inputs:
+        usage = {}
+      else:
+        usage["cache_read_input_tokens"] = cached
     raw_model_usage = safe.get("model_usage") if isinstance(safe.get("model_usage"), dict) else safe.get("modelUsage")
     model_usage = dict(raw_model_usage) if isinstance(raw_model_usage, dict) else {}
     cli_session: str | None = fallback_session
@@ -551,6 +569,7 @@ def parse_output(
     return {
       "result": result_str,
       "usage": usage,
+      "native_usage": native_usage,
       "model_usage": model_usage,
       "cli_session": cli_session,
       "permission_denials": denials,
@@ -668,8 +687,10 @@ def run_agy(job: dict[str, Any], agent: dict[str, Any], provider: dict[str, Any]
           if isinstance(timeout_sec, (int, float)) and timeout_sec > 0
           else float("inf")
         )
+        monitor = worker_wait.ProgressMonitor(job)
         while proc.poll() is None:
           if tracked and job_id:
+            monitor.sample()
             current = runtime.settings(job_id)
             deadline = runtime.deadline(current, started)
             if current.get("cancel_requested") or time.monotonic() >= deadline:

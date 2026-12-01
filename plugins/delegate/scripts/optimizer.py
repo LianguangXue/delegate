@@ -75,8 +75,9 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
   if previous:
     prior_tier = tier(previous["model"])
     prior_effort = EFFORTS.index(previous["effort"]) if previous["effort"] in EFFORTS else 0
-    desired = (max(desired[0], min(2, prior_tier + (previous.get("review") == "needs-work"))),
-               EFFORTS[min(max(EFFORTS.index(desired[1]), prior_effort + (previous.get("review") == "needs-work")),
+    report_rejected = at.report_needs_work(previous)
+    desired = (max(desired[0], min(2, prior_tier + report_rejected)),
+               EFFORTS[min(max(EFFORTS.index(desired[1]), prior_effort + report_rejected),
                            len(EFFORTS) - 1)])
   rows = _catalog_rows(provider, catalog)
   lane = {0: "simple", 1: "standard", 2: "complex"}[desired[0]]
@@ -227,7 +228,9 @@ def pressure(sample: dict[str, Any], provider: str) -> dict[str, Any]:
 def observations(task: dict[str, Any], agent: str, model: str, effort: str,
                  history: dict[str, Any]) -> dict[str, Any]:
   """Include failed attempts in empirical expected cost; no quality claim from unreviewed jobs."""
-  costs, overheads, accepted, attempts, unknown = [], [], 0, 0, 0
+  costs, worker_costs, overheads = [], [], []
+  accepted = attempts = unknown = ambiguous = 0
+  legacy_reviewer = at.reviewer_role({"agent": agent, "role": st.DEFAULT_CONFIG["agents"].get(agent)})
   for previous in history.values():
     for job in previous["rows"]:
       if job.get("model_attempted") is False:
@@ -237,18 +240,24 @@ def observations(task: dict[str, Any], agent: str, model: str, effort: str,
       if (job["agent"], job["model"], job["effort"]) != (agent, model, effort):
         continue
       attempts += 1
-      unknown += not job.get("quality_known", True)
-      if job["tokens"] is not None and previous["parent_share"] is not None:
-        costs.append(job["tokens"])
-        overheads.append(previous["parent_share"])
+      ambiguous_row = job.get("review_ambiguous", legacy_reviewer and not job["accepted"])
+      ambiguous += ambiguous_row
+      unknown += ambiguous_row or not job.get("quality_known", True)
+      if job["tokens"] is not None:
+        worker_costs.append(job["tokens"])
+        if previous["parent_share"] is not None:
+          costs.append(job["tokens"])
+          overheads.append(previous["parent_share"])
       accepted += job["accepted"]
   quality_known_attempts = attempts - unknown
-  rate_denom = quality_known_attempts if quality_known_attempts >= 3 else attempts
+  rate_denom = quality_known_attempts if quality_known_attempts >= 3 else attempts - ambiguous
   return {"attempts": attempts, "accepted": accepted, "unreviewed": unknown,
           "quality_known_attempts": quality_known_attempts,
           "cost_samples": len(costs), "smoothed_success_rate": (accepted + 1) / (rate_denom + 2),
           "mean_attempt_tokens": statistics.mean(costs) if costs else None,
-          "mean_parent_share": statistics.mean(overheads) if overheads else None}
+          "mean_parent_share": statistics.mean(overheads) if overheads else None,
+          "worker_cost_samples": len(worker_costs),
+          "mean_worker_tokens": statistics.mean(worker_costs) if worker_costs else None}
 
 
 def default_work_item(
@@ -335,12 +344,20 @@ def _error_signature(err: Any) -> str:
   return ""
 
 
-def _is_gate_review_job(job: dict[str, Any]) -> bool:
-  """Return True when a job is a gate/read-only review rather than a worktree builder."""
-  if job.get("review_gate") or job.get("workflow") == "gate-review":
-    return True
-  workspace = (job.get("role") or {}).get("workspace")
-  return workspace != "worktree" and not str(job.get("agent", "")).endswith("-builder")
+def _latest_subject_review(jobs: list[dict[str, Any]]) -> dict[str, Any]:
+  """Return the newest job with an explicit judgment of the subject."""
+  return next((j for j in reversed(jobs) if j.get("subject_verdict") in at.SUBJECT_VERDICTS), {})
+
+
+def open_gate_rounds(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+  """Return the needs-work rounds that constrain further reviews of the subject."""
+  rounds = []
+  for job in reversed(jobs):
+    if job.get("subject_verdict") == "passed":
+      break
+    if at.counts_gate_round(job):
+      rounds.append(job)
+  return list(reversed(rounds))
 
 
 def work_state(task: dict[str, Any], work_item: str) -> dict[str, Any] | None:
@@ -349,7 +366,13 @@ def work_state(task: dict[str, Any], work_item: str) -> dict[str, Any] | None:
   running = [j["id"] for j in jobs if j["status"] in ACTIVE]
   if running:
     return {"action": "wait", "job_ids": running, "reason": "This work item already has running work"}
-  accepted = [j for j in jobs if j.get("review") == "accepted"]
+  latest_subject = _latest_subject_review(jobs)
+  subject_verdict = latest_subject.get("subject_verdict")
+  if subject_verdict == "blocked":
+    return {"action": "replan", "job_id": latest_subject["id"], "work_item": work_item,
+      "subject_verdict": subject_verdict, "reason": "Subject review is blocked; resolve the blocker and verify it before continuing"}
+  accepted = [j for j in jobs if j.get("status") == "completed" and not j.get("error") and j.get("review") == "accepted" and (
+    not latest_subject or (j is latest_subject and subject_verdict == "passed"))]
   if accepted and not accepted[-1].get("evidence_checkpoint"):
     return {"action": "replan", "job_id": accepted[-1]["id"], "work_item": work_item,
       "reason": "Accepted result lacks an evidence checkpoint; revalidate before reuse",
@@ -364,7 +387,7 @@ def work_state(task: dict[str, Any], work_item: str) -> dict[str, Any] | None:
       return {"action": "replan", "reason": "; ".join(check["blockers"])}
   if accepted:
     return {"action": "reuse", "job_id": accepted[-1]["id"], "reason": "Reuse validated output instead of repeating it"}
-  needs_work = [j for j in jobs if _is_gate_review_job(j) and j.get("review") == "needs-work"]
+  needs_work = open_gate_rounds(jobs)
   review_round = len(needs_work)
   if review_round >= advisory.MAX_REVIEW_ROUNDS:
     return {
@@ -414,7 +437,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
          escalate: bool = False, permissions: str = "auto",
          writable_roots: list[str] | None = None, network_access: bool | None = None,
          workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
-         estimated_lines: int | None = None) -> dict[str, Any]:
+         estimated_lines: int | None = None, requested_model: str = "auto",
+         requested_effort: str = "auto", task_hint: str = "") -> dict[str, Any]:
   """Recommend main or a concrete role/model/effort; no inference or dispatch occurs here.
 
   Args:
@@ -440,6 +464,9 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
     blind_context: Whether independent blind second-opinion mode was requested.
     review_gate: Whether 2-tier ``BLOCKING`` vs ``ADVISORY`` review gate was requested.
     estimated_lines: Optional changed-line estimate for inline break-even gating.
+    requested_model: Optional exact model constraint for automatic agent selection.
+    requested_effort: Optional exact supported reasoning effort.
+    task_hint: Task text for assessing the workflow and sensitive review scope.
 
   Returns:
     Recommendation dictionary with ``action``, ``advisory``, and selected route or ``replan`` reason.
@@ -451,6 +478,10 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   if type(escalate) is not bool or type(blind_context) is not bool or type(review_gate) is not bool:
     raise ValueError("escalate, blind_context, and review_gate must be booleans")
   workflow = advisory.normalize_workflow(workflow)
+  if not isinstance(requested_model, str) or not requested_model.strip():
+    raise ValueError("requested_model must be an exact model ID or auto")
+  if requested_effort not in ("auto", *EFFORTS):
+    raise ValueError("requested_effort must be auto or a supported reasoning effort")
   if estimated_lines is not None and (type(estimated_lines) is not int or estimated_lines < 0):
     raise ValueError("estimated_lines must be a non-negative integer or None")
   permissions = capabilities.normalize_permissions(permissions)
@@ -461,9 +492,11 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   if complexity == "auto":
     complexity = ""
   effective_review_gate = review_gate or workflow == "gate-review"
+  worker_requested = (effective_review_gate or blind_context or workflow == "dual-plan"
+                      or requested_model != "auto" or requested_effort != "auto")
   sensitive_scope = advisory.is_sensitive_scope(
     [*(required_files or []), *(output_files or [])],
-    (task_profile or {}).get("reason", "") or category,
+    task_hint or (task_profile or {}).get("reason", "") or category,
   )
   shell = policy.assess(
     task_profile, complexity, review_gate=effective_review_gate, sensitive_scope=sensitive_scope,
@@ -510,7 +543,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
     allowed_pool = [n for n in launch["authorized_agents"] if state["agents"] is None or n in state["agents"]]
     state = {**state, "agents": allowed_pool}
   early_adv = advisory.recommend(
-    (task_profile or {}).get("reason", "") or category or work_item,
+    task_hint or (task_profile or {}).get("reason", "") or category or work_item,
     caller_host=state.get("host_kind", "claude"),
     workflow="gate-review" if effective_review_gate and workflow == "auto" else workflow,
     task_profile=task_profile,
@@ -556,9 +589,9 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   prior = work_jobs[-1] if work_jobs else {}
   if task_profile is None:
     task_profile = policy.normalize(prior.get("task_profile"))
-  task_hint = str(prior.get("task") or (task_profile or {}).get("reason") or category or work_item)
+  task_hint = str(task_hint or prior.get("task") or (task_profile or {}).get("reason") or category or work_item)
   sensitive_scope = advisory.is_sensitive_scope([*(required_files or []), *(output_files or [])], task_hint)
-  review_round = sum(1 for j in work_jobs if _is_gate_review_job(j) and j.get("review") == "needs-work")
+  review_round = len(open_gate_rounds(work_jobs))
   adv_rec = advisory.recommend(
     task_hint,
     caller_host=state.get("host_kind", "claude"),
@@ -593,8 +626,10 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
       "reason": adv_rec["reason"],
     }
   # Classification belongs to this work item; do not relabel its parent ledger.
-  task = {**task, "complexity": assessment["complexity"],
-          "category": (category or prior.get("category") or task["category"])[:80]}
+  classification = category or prior.get("category") or task["category"]
+  if not category and classification == "general":
+    classification = (task_profile or {}).get("kind") or (workflow if workflow != "auto" else "general")
+  task = {**task, "complexity": assessment["complexity"], "category": classification[:80]}
   if task["token_budget"] and measurement["total"]["processed_tokens"] >= task["token_budget"]:
     return {"action": "replan", "advisory": adv_rec,
             "reason": "Observed task dispatch budget exhausted; no new work authorized by this plan"}
@@ -608,11 +643,13 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   if not estimated_main_tokens and len(main_samples) >= 3:
     main_tokens, main_source = round(statistics.median(main_samples)), "empirical main-only tasks"
   if (estimated_lines is not None and estimated_lines <= advisory.INLINE_LINE_THRESHOLD
-      and not effective_review_gate and workflow != "dual-plan" and not needs_environment):
+      and not worker_requested and not needs_environment):
     return {"action": "main", "reason": adv_rec["reason"], "assessment": assessment,
             "advisory": adv_rec, "estimate_source": "inline line-count break-even gate"}
   # Trivial work remains in main even if another subscription has unused capacity.
   if task["complexity"] == "trivial":
+    if worker_requested:
+      return {"action": "replan", "advisory": adv_rec, "reason": "Trivial inline work conflicts with the requested worker constraints; use an explicit role for a one-shot dispatch"}
     if needs_environment:
       return {
         "action": "replan",
@@ -629,14 +666,14 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   target_workspace = "worktree" if operation == "write" else "read-only"
   matched_providers = {
     role["provider"] for name, role in cfg["agents"].items()
-    if role["enabled"] and role["automatic"] and cfg["providers"][role["provider"]]["enabled"]
+    if service.automatic_allowed(role, workflow, target_workspace) and cfg["providers"][role["provider"]]["enabled"]
     and (state["agents"] is None or name in state["agents"])
     and role["workspace"] == target_workspace
   }
   execution_specs, capability_errors = {}, {}
   for name, role in cfg["agents"].items():
     provider = cfg["providers"][role["provider"]]
-    if not role["enabled"] or not role["automatic"] or not provider["enabled"]:
+    if not service.automatic_allowed(role, workflow, target_workspace) or not provider["enabled"]:
       continue
     if state["agents"] is not None and name not in state["agents"]:
       continue
@@ -698,18 +735,21 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   if previous_jobs:
     prior = previous_jobs[-1]
     prior_tier = tier(prior["model"])
-    desired_tier = max(desired_tier, min(2, prior_tier + (prior.get("review") == "needs-work")))
+    report_rejected = at.report_needs_work(prior)
+    desired_tier = max(desired_tier, min(2, prior_tier + report_rejected))
     level = EFFORTS.index(prior["effort"]) if prior["effort"] in EFFORTS else 2
-    desired_effort = EFFORTS[min(max(EFFORTS.index(desired_effort), level + (prior.get("review") == "needs-work")),
+    desired_effort = EFFORTS[min(max(EFFORTS.index(desired_effort), level + report_rejected),
                                 len(EFFORTS) - 1)]
   lane = "complex" if desired_tier == 2 else task["complexity"]
   for name, role in cfg["agents"].items():
     provider_name = role["provider"]
     provider = cfg["providers"][provider_name]
-    if not role["enabled"] or not role["automatic"] or not provider["enabled"]:
+    if not service.automatic_allowed(role, workflow, target_workspace) or not provider["enabled"]:
       continue
     if state["agents"] is not None and name not in state["agents"]:
       continue
+    if host == "antigravity" and provider["kind"] == "antigravity" and role.get("automatic_workflows"):
+      continue  # The scoped pilot provides another harness's perspective.
     if state["strategy"] == "preserve-parent" and parent_provider and provider_name == parent_provider:
       continue
     if state["strategy"] == "preserve-claude" and provider["kind"] == "claude":
@@ -727,6 +767,12 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         quotas[provider_name] = service.quota(provider_name, refresh=refresh, session_id=session_id)
         pressures[provider_name] = pressure(quotas[provider_name], "codex" if provider["kind"] == "codex" else "claude")
       catalog, quota = catalogs[provider_name], quotas[provider_name]
+      if provider["kind"] == "antigravity" and catalog.get("launch_available") is False:
+        errors[provider_name] = "No eligible models confirmed by agy models"
+        continue
+      if catalog.get("credential_present") is False:
+        errors[provider_name] = "Provider credentials are unavailable"
+        continue
       if provider["kind"] == "codex":
         service.check_quota(quota, cfg["quota_reserve_percent"])
       available = pressures[provider_name]["remaining_percent"]
@@ -734,12 +780,15 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         errors[provider_name] = "Known quota is at or below the configured reserve"
         continue
       if quota.get("data", {}).get("is_available") is False:
+        errors[provider_name] = "Provider reports insufficient balance"
         continue
       rows = _catalog_rows(provider, catalog)
       default_name = (role or {}).get("default_model") or (provider or {}).get("default_model")
       options = []
       for row in rows:
         model = row.get("model", row.get("id"))
+        if requested_model != "auto" and model != requested_model:
+          continue
         rejection = dispatch_policy.reason(
           model, role, provider, escalate, previous_jobs[-1] if previous_jobs else None,
           cfg, complexity=task["complexity"], review_gate=effective_review_gate,
@@ -748,7 +797,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         if rejection:
           errors[provider_name + ":" + model] = rejection
           continue
-        if row.get("hidden"):
+        if row.get("hidden") and requested_model == "auto":
           continue
         if role.get("models") is not None and model not in role["models"]:
           continue
@@ -757,8 +806,11 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         if quota.get("status") == "limited" and quota.get("model") == model:
           continue
         levels = _row_efforts(row, provider, catalog)
-        levels = [e for e in levels if e in EFFORTS and EFFORTS.index(e) <= EFFORTS.index(policy.MAX_AUTO_EFFORT)
-                  and (role.get("efforts") is None or e in role["efforts"])]
+        levels = [e for e in levels if e in EFFORTS and (role.get("efforts") is None or e in role["efforts"])]
+        if requested_effort == "auto":
+          levels = [e for e in levels if EFFORTS.index(e) <= EFFORTS.index(policy.MAX_AUTO_EFFORT)]
+        else:
+          levels = [e for e in levels if e == requested_effort]
         model_tier = effective_tier(
           model, desired_tier, row.get("description", ""),
           role=role, provider=provider, escalate=escalate,
@@ -766,7 +818,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         )
         if model_tier < desired_tier:
           continue
-        if desired_tier == 2:
+        if desired_tier == 2 or effective_review_gate:
           levels = [e for e in levels if EFFORTS.index(e) >= EFFORTS.index("high")]
         if previous_jobs and tier(model) <= tier(previous_jobs[-1]["model"]):
           previous_level = EFFORTS.index(previous_jobs[-1]["effort"]) if previous_jobs[-1]["effort"] in EFFORTS else 0
@@ -776,26 +828,32 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         effort = min(levels, key=lambda e: abs(EFFORTS.index(e) - EFFORTS.index(desired_effort)))
         options.append((abs(model_tier - desired_tier), model, effort, model_tier, _generation_rank(row)))
       if not options:
+        errors.setdefault("agent:" + name, "No model/effort meets the request, capability floor and configured policies")
         continue
       for _, model, effort, model_tier, generation_rank in options:
         observed = observations(task, name, model, effort, history)
-        source = "empirical" if (
-          task["category"] != "general"
-          and observed.get("quality_known_attempts", observed.get("attempts", 0)) >= 3
-          and observed["cost_samples"] >= 3
-        ) else "bootstrap"
+        quality_samples = observed.get("quality_known_attempts", observed.get("attempts", 0))
+        comparable = task["category"] != "general" and quality_samples >= 3
         startup = 18000 if provider["kind"] == "codex" else (14000 if desired_tier >= 1 else 5000)
-        handoff = observed["mean_parent_share"] if source == "empirical" else 4000 + context_chars // 4
+        handoff = 4000 + context_chars // 4
         excess_tier = max(0, model_tier - desired_tier)
         effort_step = max(0, EFFORTS.index(effort) - EFFORTS.index(desired_effort))
         tier_basis = max(main_tokens, 40000)
         tier_overhead = round(tier_basis * 0.35 * excess_tier + main_tokens * 0.15 * effort_step)
-        expected = ((observed["mean_attempt_tokens"] + handoff) / observed["smoothed_success_rate"]
-                    if source == "empirical" else startup + handoff + main_tokens + tier_overhead)
+        if comparable and observed["cost_samples"] >= 3:
+          source = "empirical"
+          expected = (observed["mean_attempt_tokens"] + observed["mean_parent_share"]) / observed["smoothed_success_rate"]
+        elif comparable and observed.get("worker_cost_samples", 0) >= 3:
+          source = "observed worker + estimated handoff"
+          expected = (observed["mean_worker_tokens"] + handoff) / observed["smoothed_success_rate"]
+        else:
+          source = "bootstrap"
+          expected = startup + handoff + main_tokens + tier_overhead
         quota_pressure = pressures[provider_name]
         candidates.append({"action": "delegate", "agent": name, "provider": provider_name, "model": model,
           "provider_default": bool(provider.get("is_default")),
           "default_model_rank": 0 if (default_name and model == default_name) else 1,
+          "workflow_rank": int(workflow != "auto" and adv_rec.get("agent") != name),
           "model_family": policy.family(model), "preference_rank": policy.preference(model, lane),
           "generation_rank": generation_rank,
           "routing_lane": lane, "minimum_capability_tier": desired_tier,
@@ -818,7 +876,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
                   or (remaining is not None and remaining <= 20 and main_tokens > 3000))
   # The parent transcript does not expose its effort. Do not assume a frontier
   # parent is already using the high reasoning required by complex work.
-  if not needs_environment and not reserve_main and desired_tier < 2 and (parent_tier is not None and parent_tier >= desired_tier
+  if not worker_requested and not needs_environment and not reserve_main and desired_tier < 2 and (parent_tier is not None and parent_tier >= desired_tier
                            or parent_tier is None and desired_tier < 2):
     candidates.append(main)
   if not candidates:
@@ -833,6 +891,22 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
     candidates.remove(main)  # Preserve the stronger parent for reasoning rather than substantial lower-tier execution.
     reserve_main = True
   selected, selection_policy = policy.select(candidates, desired_tier)
+  alternative = selection_policy["alternative"]
+  reason = f"{selected.get('agent', 'main')} ({selected.get('model') or 'parent model'}): {selection_policy['deciding_factor']}"
+  if alternative:
+    reason += f" vs {alternative.get('agent') or 'main'} ({alternative.get('model') or 'parent model'})"
+  providers_compared = sorted({c["provider"] for c in candidates if c["action"] == "delegate"})
+  if len(providers_compared) == 1:
+    for key, problem in errors.items():
+      rejected = cfg["agents"].get(key.removeprefix("agent:"), {}).get("provider") if key.startswith("agent:") else key
+      if rejected in cfg["providers"] and rejected not in providers_compared:
+        reason += f"; {rejected} unavailable: {problem[:150]}"
+        break
+  comparison = {"scope": "automatic eligible routes", "reason": reason, "providers_compared": providers_compared,
+                "expected_processed_tokens": selected["expected_processed_tokens"],
+                "estimate_source": selected["estimate_source"], "alternative": alternative,
+                "remaining_percent": selected["quota"].get("remaining_percent"),
+                "eligible_candidates": selection_policy["eligible_candidates"]}
   result = {**selected, "id": "p" + uuid.uuid4().hex[:16], "session_id": session_id, "task_id": task["id"],
             "cwd": cwd, "required_files": required_files, "output_files": output_files,
             "assessment": assessment, "advisory": adv_rec, "workflow": workflow,
@@ -843,7 +917,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
             "requirements": capabilities.normalize(requirements),
             "work_item": work_item, "complexity": task["complexity"], "category": task["category"],
             "created_at": time.time(), "operation": operation,
-            "reason": "Meet capability and reserve constraints, bound expected work, preserve scarce quota, then apply model preferences",
+            "reason": reason, "route_comparison": comparison,
             "selection_policy": selection_policy,
             "parent_reserved": reserve_main,
             "parent_in_cost_comparison": main in candidates,

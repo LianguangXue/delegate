@@ -1,5 +1,7 @@
 """Owned, cancellable worktree preparation with durable recovery receipts."""
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from collections.abc import Callable
+from tempfile import TemporaryDirectory
 from typing import Any
 from contextvars import ContextVar
 import os
@@ -16,11 +18,18 @@ _CLEANUP = ContextVar("delegate_workspace_cleanup", default=False)
 _STDLIB_POPEN = subprocess.Popen
 
 
+def git_environment() -> dict[str, str]:
+  """Isolate Git's repository and pathspec settings while preserving author identity."""
+  return {
+    k: v for k, v in os.environ.items()
+    if not k.startswith("GIT_") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
+  }
+
+
 def _run_git(
   cmd: list[str],
   env: dict[str, str],
   timeout: int,
-  check: bool = False,
 ) -> subprocess.CompletedProcess[str]:
   """Run a short Git preflight command, isolating stdlib Popen from worker-spawn patches."""
   if (
@@ -32,7 +41,6 @@ def _run_git(
       stdin=subprocess.DEVNULL,
       stdout=subprocess.PIPE,
       stderr=subprocess.PIPE,
-      text=True,
       env=env,
     ) as proc:
       try:
@@ -41,10 +49,9 @@ def _run_git(
         proc.kill()
         proc.communicate()
         raise
-    if check and proc.returncode != 0:
-      raise subprocess.CalledProcessError(proc.returncode, cmd, output=out, stderr=err)
-    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
-  return subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=timeout, check=check)
+    return subprocess.CompletedProcess(cmd, proc.returncode, os.fsdecode(out), os.fsdecode(err))
+  result = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout)
+  return subprocess.CompletedProcess(cmd, result.returncode, os.fsdecode(result.stdout), os.fsdecode(result.stderr))
 
 
 def run(job_id: str, cwd: str, *args: str, timeout: float | None = None,
@@ -55,7 +62,7 @@ def run(job_id: str, cwd: str, *args: str, timeout: float | None = None,
     seconds = min(seconds, 60)
   if not _CLEANUP.get() and st.job(job_id).get("cancel_requested"):
     raise InterruptedError("Workspace preparation cancelled")
-  env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))}
+  env = git_environment()
   command = ["git", "-C", cwd, *args]
   mark_helper(job_id, True, phase=phase, heartbeat=time.time())
   try:
@@ -179,16 +186,138 @@ def rollback(job_id: str, source: str, path: Path) -> None:
     _CLEANUP.reset(token)
 
 
-def _has_git_marker(path: Path) -> bool:
-  """Return True if ``path`` or any ancestor directory contains a ``.git`` entry."""
-  cur = path
-  for _ in range(32):
-    if (cur / ".git").exists():
-      return True
-    if cur.parent == cur:
-      break
-    cur = cur.parent
-  return False
+def _probe(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+  literal = ["--literal-pathspecs"] if args[0] in {"diff", "ls-files", "ls-tree"} else []
+  return _run_git(
+    ["git", *literal, "-c", "core.fsmonitor=false", "-C", str(cwd), *args],
+    env={**git_environment(), "GIT_OPTIONAL_LOCKS": "0"}, timeout=15,
+  )
+
+
+def _require_checkout(cwd: Path, resume: bool = False) -> tuple[Path, str]:
+  remedy = (
+    "Restore the original worktree or start a fresh task."
+    if resume else "Choose a Git checkout with an existing commit. For inspection only, use permissions='read-only'."
+  )
+  try:
+    top = _probe(cwd, "rev-parse", "--show-toplevel")
+    if top.returncode != 0 or not top.stdout.strip():
+      raise ValueError(f"Worktree delegation requires a Git checkout at cwd {str(cwd)!r}. {remedy}")
+    head = _probe(cwd, "rev-parse", "--verify", "HEAD^{commit}")
+    if head.returncode != 0:
+      raise ValueError(f"Worktree delegation requires a valid Git HEAD at cwd {str(cwd)!r}. {remedy}")
+  except (OSError, subprocess.TimeoutExpired) as exc:
+    raise ValueError(f"Could not verify Git checkout at cwd {str(cwd)!r}. {remedy} {exc}") from None
+  return Path(top.stdout.removesuffix("\n")).resolve(), head.stdout.strip()
+
+
+def _ignore_args(paths: list[str]) -> list[str]:
+  # check-ignore rejects --literal-pathspecs. A ./ prefix disables pathspec magic;
+  # check-ignore tests the literal pathname, including embedded wildcard characters.
+  return ["check-ignore", "--no-index", "--", *("./" + name for name in paths)]
+
+
+def _reject_ignored(root: Path, output: str) -> None:
+  if output:
+    raise ValueError(
+      f"Git ignores declared commit_paths at worktree root for {str(root)!r}: {output.rstrip()}. "
+      "Choose commit paths Git can track or update the applicable ignore rules before submitting."
+    )
+
+
+def check_commit_paths(root: Path, paths: list[str], read_git: Callable[..., str]) -> None:
+  """Reject ignored explicit paths while allowing exact paths already tracked."""
+  if not paths:
+    return
+  tracked = set(read_git(root, "ls-files", "-z", "--", *paths).split("\0"))
+  pending = [name for name in paths if PurePosixPath(name).as_posix() not in tracked]
+  if pending:
+    _reject_ignored(root, read_git(root, *_ignore_args(pending)))
+
+
+def _read_probe(cwd: Path, *args: str) -> str:
+  result = _probe(cwd, *args)
+  if result.returncode and not (args[0] == "check-ignore" and result.returncode == 1):
+    raise ValueError(f"Could not check Git paths at {str(cwd)!r}: {result.stderr.strip()}")
+  return result.stdout
+
+
+def preflight_resume(cwd: str, worktree: str | None, commit_paths: list[str]) -> None:
+  """Validate the resumed checkout and its current ignore rules without touching its index."""
+  root, _ = _require_checkout(Path(cwd), resume=True)
+  if not worktree or root != Path(worktree).resolve():
+    raise ValueError(f"Resume cwd {cwd!r} is outside its original Git worktree; start a fresh task.")
+  check_commit_paths(root, commit_paths, _read_probe)
+
+
+def _preflight_commit_paths(
+  root: Path, base: str, paths: list[str], inputs: list[str], automatic: list[str],
+) -> None:
+  """Evaluate the relevant ignore files from detached HEAD plus selected draft overlays."""
+  pending = []
+  pending_names = set()
+  directories = set()
+  for name in paths:
+    rel = PurePosixPath(name).as_posix()
+    kind = _probe(root, "cat-file", "-t", f"{base}:{rel}").stdout.strip()
+    if kind in {"blob", "commit"}:
+      continue
+    pending.append(name)
+    pending_names.add(rel)
+    if kind == "tree":
+      directories.add(rel)
+  if not pending:
+    return
+  ignore_files = {
+    (parent / ".gitignore").as_posix()
+    for name in pending for parent in PurePosixPath(name).parents
+  }
+  selected = set(inputs)
+  auto_candidates = sorted(set(automatic) - selected)
+  if auto_candidates:
+    changed = _read_probe(root, "diff", "--name-only", "-z", base, "--", *auto_candidates)
+    untracked = _read_probe(root, "ls-files", "--others", "--exclude-standard", "-z", "--", *auto_candidates)
+    candidates = set(auto_candidates)
+    selected.update(candidates & (set(changed.split("\0")) | set(untracked.split("\0"))))
+  for name in selected:
+    directories.update(p.as_posix() for p in PurePosixPath(name).parents if p.as_posix() in pending_names)
+  head_rules = ignore_files - selected
+  blobs = {}
+  if head_rules:
+    entries = _read_probe(root, "ls-tree", "-z", base, "--", *sorted(head_rules))
+    for entry in entries.split("\0"):
+      metadata, _, name = entry.partition("\t")
+      if name in head_rules:
+        mode, _, oid = metadata.split()
+        if mode in {"100644", "100755"}:
+          blobs[name] = oid
+  common = (root / _read_probe(root, "rev-parse", "--git-common-dir").removesuffix("\n")).resolve()
+  with TemporaryDirectory(prefix="delegate-ignore-") as scratch:
+    tree = Path(scratch) / "tree"
+    admin = Path(scratch) / "git"
+    tree.mkdir()
+    admin.mkdir()
+    # Supply detached HEAD and the shared config/info/exclude without registering a
+    # worktree or writing an index. Git reads only the projected ignore rules.
+    (admin / "HEAD").write_text(base + "\n")
+    (admin / "commondir").write_text(str(common) + "\n")
+    for directory in directories:
+      (tree / directory).mkdir(parents=True, exist_ok=True)
+    for name in sorted(blobs.keys() | (ignore_files & selected)):
+      if name in selected:
+        item = source_inputs.read(root, name)
+        if item is None:
+          continue
+        data = item[0]
+      else:
+        data = os.fsencode(_read_probe(root, "cat-file", "blob", blobs[name]))
+      target = tree / name
+      target.parent.mkdir(parents=True, exist_ok=True)
+      target.write_bytes(data)
+    result = _probe(tree, f"--git-dir={admin}", f"--work-tree={tree}", *_ignore_args(pending))
+    # Any projection-specific Git error is checked against the actual checkout by the worker.
+    if result.returncode in {0, 1}:
+      _reject_ignored(root, result.stdout)
 
 
 def preflight_source(
@@ -197,6 +326,7 @@ def preflight_source(
   source_inputs_base: str = "repo",
   required_files: list[str] | None = None,
   snapshot_required_files: bool = False,
+  commit_paths: list[str] | None = None,
 ) -> dict[str, Any]:
   """Validate source repo cleanliness and HEAD/snapshot availability before starting a worker.
 
@@ -206,36 +336,22 @@ def preflight_source(
     source_inputs_base: Base for ``source_inputs`` (``repo`` or ``cwd``).
     required_files: Declared required input file paths.
     snapshot_required_files: Whether dirty/untracked ``required_files`` will be snapshotted.
+    commit_paths: Literal commit paths relative to the future worktree root.
 
   Returns:
-    Summary dictionary indicating whether source preflight checked a Git repository.
+    Summary of the source repository and its dirty paths.
 
   Raises:
-    ValueError: If the source repo is dirty without draft selection, or a repo-internal required
-      file is untracked/absent from ``HEAD`` and missing from ``source_inputs``.
+    ValueError: If the checkout/HEAD is unavailable, source drafts require selection,
+      a required file is missing from the checkout and snapshot, or a commit path is ignored.
   """
   workdir = Path(cwd).resolve()
-  if not _has_git_marker(workdir):
-    return {"git_repo": False}
-  env = {
-    k: v for k, v in os.environ.items()
-    if not k.startswith("GIT_") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
-  }
-  top_proc = _run_git(
-    ["git", "-C", str(workdir), "rev-parse", "--show-toplevel"],
-    env=env, timeout=15,
-  )
-  if top_proc.returncode != 0 or not top_proc.stdout.strip():
-    return {"git_repo": False}
-  top = Path(top_proc.stdout.strip()).resolve()
+  top, base = _require_checkout(workdir)
   inputs = source_inputs.repository_paths(top, workdir, source_inputs_list or [], source_inputs_base)
-  status_proc = _run_git(
-    ["git", "-C", str(top), "status", "--porcelain", "-z", "--untracked-files=normal"],
-    env=env, timeout=15, check=True,
-  )
+  status = _read_probe(top, "status", "--porcelain", "-z", "--untracked-files=normal")
   dirty_paths: list[str] = []
   untracked_set: set[str] = set()
-  parts = status_proc.stdout.split("\0")
+  parts = status.split("\0")
   idx = 0
   while idx < len(parts):
     entry = parts[idx]
@@ -268,15 +384,20 @@ def preflight_source(
         continue
       if rel == "." or rel in inputs_set:
         continue
-      in_head = _run_git(
-        ["git", "-C", str(top), "cat-file", "-e", "HEAD:" + rel],
-        env=env, timeout=10,
-      ).returncode == 0
+      in_head = _probe(top, "cat-file", "-e", base + ":" + rel).returncode == 0
       if rel in untracked_set or not in_head:
         raise ValueError(
           "Required input is untracked/absent from HEAD and will not exist in the isolated worktree: "
           + rel + ". Include it in source_inputs or set snapshot_required_files=true; no worker was started."
         )
+  if commit_paths:
+    automatic = []
+    if snapshot_required_files:
+      for name in required_files or []:
+        path = Path(os.path.abspath(workdir / name))
+        if path.is_relative_to(top):
+          automatic.append(path.relative_to(top).as_posix())
+    _preflight_commit_paths(top, base, commit_paths, inputs, automatic)
   return {"git_repo": True, "source_root": str(top), "dirty_count": len(dirty_paths)}
 
 

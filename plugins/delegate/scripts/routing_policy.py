@@ -63,9 +63,9 @@ def family(model: str) -> str:
   if "deepseek" in name:
     return "deepseek-flash" if "flash" in name else "deepseek-pro" if "pro" in name else "other"
   if "gemini" in name:
-    if "flash" in name:
+    if "flash" in name or "hydrogen" in name:
       return "gemini-flash"
-    if "neon" in name or "hydrogen" in name or "orchestrator" in name:
+    if "neon" in name or "orchestrator" in name:
       return "gemini-neon"
     return "gemini-pro"
   for known in ("terra", "astra", "sol", "luna", "haiku", "sonnet", "opus", "fable"):
@@ -95,6 +95,7 @@ def rank_key(candidate: dict[str, Any], desired_tier: int) -> tuple:
   remaining = quota.get("remaining_percent")
   return (
     abs((tier if tier is not None else desired_tier) - desired_tier),
+    candidate.get("workflow_rank", 0),
     candidate.get("preference_rank", 0),
     candidate.get("generation_rank", 0),
     not candidate.get("provider_default", False),
@@ -118,7 +119,31 @@ def select(candidates: list[dict[str, Any]], desired_tier: int) -> tuple[dict[st
       and c["quota"]["remaining_percent"] <= SELECTION_POLICY["low_headroom_percent"]]
     close = [c for c in close if c not in deferred]
   chosen = min(close, key=lambda c: rank_key(c, desired_tier))
+  # Keep the nearest alternative from another backend when one is eligible.
+  # The same ceiling and quota decision must apply to the explanation as to the winner.
+  alternatives = [c for c in candidates if c is not chosen]
+  others = [c for c in alternatives if c.get("provider", "main") != chosen.get("provider", "main")]
+  alternative = min(others or alternatives, default=None, key=lambda c: (
+    c["expected_processed_tokens"] > ceiling, c in deferred,
+    max(0, c["expected_processed_tokens"] - ceiling), rank_key(c, desired_tier)))
+  reason = "only eligible route"
+  alternate = None
+  if alternative is not None:
+    alternate = {k: alternative.get(k) for k in
+                 ("action", "agent", "provider", "model", "effort", "expected_processed_tokens", "estimate_source")}
+    alternate["remaining_percent"] = alternative["quota"].get("remaining_percent")
+    if alternative["expected_processed_tokens"] > ceiling:
+      reason = "alternative exceeds the expected-work band"
+    elif alternative in deferred:
+      reason = "alternative has low measured quota headroom"
+    else:
+      criteria = ("capability tier", "workflow preference", "model-family preference", "model generation", "provider default",
+                  "default model", "quota reset", "quota headroom", "expected work")
+      reason = next((criterion for criterion, first, second in
+                     zip(criteria, rank_key(chosen, desired_tier), rank_key(alternative, desired_tier))
+                     if first != second), "equally ranked; configured order")
   return chosen, {**SELECTION_POLICY, "eligible_candidates": len(candidates), "within_cost_band": len(close) + len(deferred),
+    "alternative": alternate, "deciding_factor": reason,
     "deferred_low_headroom": sorted({c.get("provider", "main") for c in deferred}),
     "minimum_expected_tokens": best, "expected_token_ceiling": round(ceiling),
     "quota_units": "remaining percentages are headroom signals, not comparable paid credits or token prices"}
