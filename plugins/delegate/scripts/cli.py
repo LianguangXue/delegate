@@ -517,7 +517,7 @@ def _run_ask(args: argparse.Namespace) -> int:
   perms = capabilities.normalize_permissions(args.permissions)
   effective_wf = (
     "gate-review"
-    if (args.review_gate and args.workflow == "auto")
+    if ((args.review_gate or args.review_of) and args.workflow == "auto")
     else ("dual-plan" if (args.blind and args.workflow == "auto") else args.workflow)
   )
   agent_name, adv_rec = resolve_ask_target(
@@ -591,6 +591,10 @@ def _run_ask(args: argparse.Namespace) -> int:
   call_kwargs["context"] = context_text
   if args.escalate:
     call_kwargs["escalate"] = True
+  if args.review_of is not None:
+    call_kwargs["review_of"] = args.review_of
+  if args.work_item is not None:
+    call_kwargs["work_item"] = args.work_item
   if args.progress_file is not None:
     call_kwargs["progress_file"] = args.progress_file
   if args.task_profile is not None:
@@ -607,8 +611,8 @@ def _run_ask(args: argparse.Namespace) -> int:
     return 0
 
   route = (receipt.get("selection") or {}).get("reason")
-  if route:
-    print("route: " + route, file=sys.stderr)
+  if route or receipt.get("route_origin"):
+    print("route: " + (route or receipt["route_origin"]), file=sys.stderr)
   job_id = str(receipt["id"])
   res_agent = str(receipt.get("agent") or agent_name)
   res_model = str(receipt.get("model") or model)
@@ -722,6 +726,8 @@ def parser() -> argparse.ArgumentParser:
   ask.add_argument("--escalate", action="store_true", help="Authorize policy-eligible model escalation")
   ask.add_argument("--workflow", default="auto", help="Advisory workflow tag")
   ask.add_argument("--blind", action="store_true", help="Enforce blind independent second-opinion contract")
+  ask.add_argument("--work-item", help="Stable work item shared by revisions")
+  ask.add_argument("--review-of", help="Review a revised subject under the original job's work item")
   ask.add_argument("--review-gate", action="store_true", help="Enforce 2-tier BLOCKING vs ADVISORY review gate")
   ask.add_argument("--permissions", default="auto", help="Subagent permission tier (auto, read-only, ...)")
   ask.add_argument("--files", nargs="*", action="extend", default=[], help="Required file paths")
@@ -752,7 +758,7 @@ def parser() -> argparse.ArgumentParser:
     if name == "result":
       sub.add_argument(
         "--view",
-        choices=["auto", "page", "summary", "file"],
+        choices=["auto", "page", "summary", "file", "trace"],
         default="auto",
         help="auto suppresses repeats; file exports a full private report",
       )
@@ -868,7 +874,7 @@ def main(
         if args.output is not None and not args.output.strip():
           raise ValueError("--output requires a nonempty report destination; no report was collected")
         hosts.check({"session_id": args.session_id})
-        if args.offset or args.sha256 or args.force and not args.output:
+        if args.view not in {"auto", "file"} or args.offset or args.sha256 or args.force and not args.output:
           raise ValueError("Full export uses the entire current result; no paging args, and --force requires --output")
         if args.all:
           job = reconcile(args.job_id)

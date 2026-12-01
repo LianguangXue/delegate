@@ -37,6 +37,8 @@ worker providers (`claude-*`, `codex-*`, `agy-advisor`/`agy-builder`, `deepseek-
 
 When the user has not pinned a provider, use `ask auto` or `delegate_run(agent="auto", model="auto", effort="auto")` with the per-item profile and permissions. Read `selection.reason` for the actual choice and alternative. For a configured Antigravity advisor, use `workflow="copy-ux"` or `"dual-plan"` with a read-only workspace. Start with Hydrogen Medium for light work, Carbon Medium for ordinary review, and Neon High for complex independent reasoning when available. Fixed-role `model=auto` only searches that role. For a useful review that found a bug, verify with `verdict="accepted", subject_verdict="needs-work"` and concrete evidence. Reserve a worker `needs-work` for defects in its deliverable.
 
+For a revised subject, follow `review_followup` in the verification receipt and supply the updated evidence and inputs. Keep the original work item across rounds. A 15-minute parent deadline advisory is nonterminal; inspect the checkpoint, decide whether to extend, and re-arm the watcher to receive the final report.
+
 Apply Khazix-style zero-token dispatch discipline before spawning workers:
 - **Inline break-even gate (`estimated_lines<=40`)**: <=40-line edits, review-comment fixes, tightly coupled UI<->API
   tweaks, or tasks where the parent is already top specialist (e.g., Claude on visual frontend) stay inline.

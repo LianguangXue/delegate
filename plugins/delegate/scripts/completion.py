@@ -7,6 +7,7 @@ import uuid
 
 import storage as st
 from lifecycle import ACTIVE, alive, identity, reconcile
+import delivery
 import result_delivery
 import hosts
 
@@ -121,6 +122,8 @@ def wait(payload: dict[str, Any]) -> dict[str, Any]:
   if type(background) is not bool:
     raise ValueError("wait background must be a boolean")
   sid, jid = payload["session_id"], payload["job_id"]
+  if background:
+    hosts.check(payload)
   # Reuse the public ownership checks before registering a real waiter.
   service.jobs(sid, "watch" if background else "status", jid)
   token = register(jid, "host-background" if background else "foreground")
@@ -132,6 +135,10 @@ def wait(payload: dict[str, Any]) -> dict[str, Any]:
         return {"id": jid, "session_id": sid, "status": job["status"],
           "notification": "Delegate finished; collect all result pages and validate before acceptance",
           "needs_result": not bool(job.get("collected_at")), "next_result_call": result_delivery.next_call(job)}
+      if background and (warning := delivery.claim_parent_deadline(job, sid, hosts.caller_host())):
+        return {"id": jid, "session_id": sid, "status": "running", "needs_result": False,
+          "parent_deadline_warning": warning, "notification": delivery.parent_deadline_notice(jid, sid, warning),
+          "next_wait_stdin": {"session_id": sid, "job_id": jid, "background": True}}
       if time.monotonic() - last_heartbeat >= 10:
         heartbeat(jid, token)
         last_heartbeat = time.monotonic()

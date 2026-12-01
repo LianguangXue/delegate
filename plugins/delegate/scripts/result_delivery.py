@@ -1,5 +1,6 @@
 """Valid bounded result pages with complete-delivery bookkeeping, separate from acceptance."""
-from typing import Any
+from contextlib import contextmanager
+from typing import Any, Iterator
 import hashlib
 import json
 import os
@@ -41,6 +42,90 @@ def validate(offset: int, limit: int, expected: str) -> None:
     raise ValueError("Pass result_sha256 from the previous page when result_offset is nonzero")
 
 
+@contextmanager
+def capture_messages(job_id: str) -> Iterator[dict[str, tuple[str | None, str]]]:
+  """Retain already received text when the app-server fails before returning a terminal event."""
+  messages: dict[str, tuple[str | None, str]] = {}
+  try:
+    yield messages
+  except Exception:
+    if messages:
+      st.update_job(job_id, **codex_report(job_id, messages, "failed"))
+    raise
+
+
+def add_agent_message(messages: dict[str, tuple[str | None, str]], item: dict[str, Any]) -> None:
+  """Retain observable assistant messages by item ID, including the provider's phase when known."""
+  if item.get("type") != "agentMessage" or not isinstance(item.get("text"), str):
+    return
+  key = item.get("id") or str(len(messages))
+  old_phase = messages[key][0] if key in messages else None
+  phase = item.get("phase") or old_phase
+  text = item["text"] or messages.get(key, (None, ""))[1]
+  messages[key] = (phase, text)
+
+
+def merge_turn_messages(messages: dict[str, tuple[str | None, str]],
+                        items: list[dict[str, Any]]) -> dict[str, tuple[str | None, str]]:
+  """Use terminal item order, keeping stream-only messages next to their preceding shared item."""
+  snapshot = {}
+  for item in items:
+    if not isinstance(item, dict) or item.get("type") != "agentMessage" or not isinstance(item.get("id"), str):
+      continue
+    key = item["id"]
+    if key in messages and key not in snapshot:
+      snapshot[key] = messages[key]
+    add_agent_message(snapshot, item)
+  if not snapshot:
+    return messages
+  extras: dict[str | None, dict[str, tuple[str | None, str]]] = {}
+  previous = None
+  for key, value in messages.items():
+    if key in snapshot:
+      previous = key
+    else:
+      extras.setdefault(previous, {})[key] = value
+  ordered = dict(extras.get(None, {}))
+  for key, value in snapshot.items():
+    ordered[key] = value
+    ordered.update(extras.get(key, {}))
+  return ordered
+
+
+def codex_report(job_id: str, messages: dict[str, tuple[str | None, str]], status: str) -> dict[str, Any]:
+  """Use explicit terminal answers on success and preserve ambiguous or interrupted output in full."""
+  full = "\n\n".join(text for _, text in messages.values())
+  finals = [text for phase, text in messages.values() if phase == "final_answer" and text.strip()]
+  if status != "completed" or not finals:
+    return {"result": full, "report_source": "all_agent_messages"}
+  result = {"result": "\n\n".join(finals), "report_source": "final_answer"}
+  if len(messages) != len(finals):
+    try:
+      st.write("message-trace-" + st.key(job_id) + ".json", {"job_id": job_id, "messages": [
+        {"id": key, "phase": phase, "text": text} for key, (phase, text) in messages.items()]})
+    except OSError:
+      return {"result": full, "report_source": "all_agent_messages", "trace_storage_failed": True}
+    result["trace_message_count"] = len(messages)
+  return result
+
+
+def trace_receipt(job: dict[str, Any]) -> dict[str, Any]:
+  """Point to the job's private assistant-message trace without acknowledging report delivery."""
+  response = receipt(job)
+  path = st.root() / ("message-trace-" + st.key(job["id"]) + ".json")
+  available = bool(job.get("trace_message_count") and not path.is_symlink() and path.is_file())
+  return {**response, "result_view": "trace", "trace_file": str(path) if available else None,
+          "trace_message_count": job.get("trace_message_count", 0), "trace_available": available}
+
+
+def report_preview(job: dict[str, Any]) -> dict[str, Any]:
+  """Return a bounded extract of the canonical report without changing its collection proof."""
+  text = job.get("result") or ""
+  preview = text[:1200]
+  return {**receipt(job), "result_view": "summary", "summary_text": preview,
+          "summary_truncated": len(preview) < len(text)}
+
+
 def next_call(job: dict[str, Any], offset: int = 0, expected: str = "", limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
   """Return a ready-to-use tool request rather than requiring private-record reads."""
   arguments = {"session_id": job["session_id"], "action": "result", "job_id": job["id"],
@@ -60,6 +145,36 @@ def proof(job: dict[str, Any]) -> tuple[str, list[list[int]], bool]:
   return digest, ranges, complete
 
 
+def review_followup(job: dict[str, Any]) -> dict[str, Any] | None:
+  """Offer review coordinates only; the parent supplies the revised brief and acceptance."""
+  if job.get("status") != "completed" or job.get("error") or not job.get("collected_at") or not at.counts_gate_round(job):
+    return None
+  import advisory
+  number = job.get("review_round_number")
+  if number is not None and number >= advisory.MAX_REVIEW_ROUNDS:
+    return {"action": "escalate_to_user", "work_item": job.get("work_item"), "review_round_number": number}
+  if job.get("loop_id"):
+    loop = st.read("loop-" + st.key(job["loop_id"]) + ".json") or {}
+    if loop.get("current_job") != job["id"] or loop.get("session_id") != job["session_id"]:
+      return None
+    return {"name": "delegate_loop", "arguments": {"action": "retry", "session_id": job["session_id"],
+            "loop_id": job["loop_id"], "job_id": job["id"]},
+            "instruction": "Review the current loop step and supply its revised run_spec before retrying."}
+  sid, tid = job["session_id"], job.get("task_id")
+  state = st.session(sid)
+  if not tid or state.get("active_task") != tid:
+    return None
+  if state["mode"] != "auto":
+    return {"action": "manual_review", "review_of": job["id"], "work_item": job.get("work_item", "main"),
+            "instruction": "A new review requires an explicitly authorized role in this session."}
+  return {"name": "delegate_run", "arguments": {"session_id": sid, "review_of": job["id"],
+          "work_item": job.get("work_item", "main"), "agent": "auto", "model": "auto", "effort": "auto",
+          "operation": "read", "permissions": "read-only", "workflow": "gate-review",
+          "cwd": job.get("source_cwd") or job.get("cwd")},
+          "required_from_parent": ["task", "acceptance", "rationale"],
+          "instruction": "After revising the subject, supply its revision, checks and current input files. Keep the same work item."}
+
+
 def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
   """Return a small acknowledgement or continuation handle, never repeat the report body."""
   text = job.get("result") or ""
@@ -70,7 +185,7 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
       break
     offset = max(offset, hi)
   result = {k: job[k] for k in ("id", "session_id", "status", "agent", "provider_name", "model", "effort", "review",
-    "subject_verdict", "codex_session", "cli_session") if k in job}
+    "work_item", "task_id", "review_of", "review_round_number", "subject_verdict", "route_origin", "report_source", "trace_message_count", "codex_session", "cli_session") if k in job}
   result.update(result_view="receipt", result_text_included=False, result_unchanged=unchanged,
     result_total_chars=len(text), result_sha256=digest, result_delivery_complete=complete,
     next_result_call=next_call(job, offset if offset < len(text) else 0, digest) if not complete else None,
@@ -100,12 +215,15 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
       "next_result_call": result["next_result_call"], "reread_result_call": result["reread_result_call"],
       "full_result_call": result["full_result_call"],
       "export_command": result["export_command"]}
+  followup = review_followup(job)
+  if followup:
+    result["review_followup"] = followup
   return result
 
 
 def compact(value: dict[str, Any]) -> dict[str, Any]:
   """Keep identity/recovery metadata when a detailed record leaves no room for text."""
-  fields = {"id", "session_id", "status", "agent", "provider_name", "model", "effort", "review", "subject_verdict",
+  fields = {"id", "route_origin", "work_item", "review_round_number", "review_of", "session_id", "status", "agent", "provider_name", "model", "effort", "review", "subject_verdict",
             "record_path", "background", "await_completion", "completion_mode", "job_runtime_version", "server_runtime_version"}
   result = {}
   shortened = []

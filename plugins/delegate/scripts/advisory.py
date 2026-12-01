@@ -340,6 +340,19 @@ def _infer_workflow(
   return "backend-module"
 
 
+def effective_workflow(requested: str, task: str, profile: dict[str, Any] | None, paths: list[str],
+                       *, blind_context: bool = False, review_gate: bool = False, review_round: int = 0) -> str:
+  """Resolve automatic intent for both CLI and MCP before comparing role permissions."""
+  requested = normalize_workflow(requested)
+  if requested != "auto":
+    return requested
+  if review_gate:
+    return "gate-review"
+  if blind_context:
+    return "dual-plan"
+  return _infer_workflow(task, profile, paths, review_round)
+
+
 def _agent_usable(
   name: str,
   agents: dict[str, Any],
@@ -533,7 +546,7 @@ def recommend(
   explicit_pool = configured_agents is not None
   agents = configured_agents if configured_agents is not None else (cfg.get("agents") or {})
 
-  effective_wf = _infer_workflow(text, profile, paths, review_round) if wf_req == "auto" else wf_req
+  effective_wf = effective_workflow(wf_req, text, profile, paths, review_round=review_round)
 
   # 1. Two-round review circuit breaker on gate-review.
   if effective_wf == "gate-review" and review_round >= MAX_REVIEW_ROUNDS:

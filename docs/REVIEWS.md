@@ -22,3 +22,13 @@ For a subject that needs revision, address the finding and redo the review under
 Persistent steps with unresolved subject findings cannot advance or finish as accepted. Use `retry` for a revised subject to retain the cycle and work item. Report collection and goal acceptance remain independent of verification.
 
 Older reviewer records with a single negative verdict can be ambiguous. Legacy `needs-work` rounds still count toward the gate cap. Ambiguous records may contribute measured cost but do not establish a quality failure or authorize a Sol-first escalation. Historical records are left as written. Proven pre-inference failures provide no model quality sample.
+
+## Reviewing a revision
+
+After collecting and verifying a review with outstanding findings, inspect `review_followup` in its verification receipt or job status. For an auto-enabled session, pass its `arguments` to `delegate_run`, adding the revised task, acceptance, rationale and current input paths. The worker starts a fresh read-only review in the same open parent task and source directory. The prior job ID binds the work item. The caller may explicitly pin a permitted reviewer. A short CLI equivalent is:
+
+```sh
+delegate-agent ask auto "Recheck the two findings against the revised code" --session-id SID --review-of JOB --files src/revised.py
+```
+
+`review_round_number` is the current one-based review round. An infrastructure failure before a finding does not consume a subject-revision round. A new `-r2` work item would be counted as a separate subject. Keep legacy keys as recorded. Persistent loops use the existing same-step retry action. At the cap, the receipt asks the parent to resolve the remaining findings.

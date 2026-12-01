@@ -10,6 +10,7 @@ tools. Do not reuse another parent session's ID. Reconnects can re-register the 
 native ID; missing IDs must not be guessed from profile/user names.
 
 For automatic dispatch, use `ask auto` or `delegate_run(agent="auto", model="auto", effort="auto")` with the task profile. The receipt explains the selected route and an alternative. When a review report correctly finds a defect, verify the report as `accepted` and record `subject_verdict="needs-work"` with evidence.
+A background waiter can return a nonterminal `parent_deadline_warning`. Inspect the reported progress and checkpoint, decide whether to extend, then re-arm the waiter to receive completion. For a revised review subject use the receipt's `review_followup` coordinates with the updated scope and evidence.
 
 ## 4×4 Cross-Host Matrix & Zero-Token Dispatch Rules (0.28.0)
 

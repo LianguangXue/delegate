@@ -104,7 +104,8 @@ JSON
 
 - result_view="auto"：首次返回正文页；相同文本已经返回过时只回简短 receipt，提供续取／重读入口。
 - result_view="page"：显式读取正文，包括重读第一页；使用 next_result_call 中的指纹和 offset。
-- result_view="summary"：只看元数据，不新增正文交付／收取标记。
+- `result_view="summary"` 返回最多 1,200 字符的报告预览。`result_view="trace"` 返回单独保存的 Codex 过程文件路径。两者均不会标记报告已收取。
+- 收取评审后，如被评对象需修改，从验收回执取 `review_followup`，补充修订说明、输入和验收条件。CLI 可传 `ask auto ... --review-of JOB`，沿用同一工作项。
 - result_view="file"：全文发布为私有 Markdown 产物，返回路径和哈希，不受正文分页截断影响。
 
 file 视图由父会话请求发布报告副本，不赋予只读 worker 额外写权限，也不改写源码。

@@ -243,10 +243,10 @@ def tool_list() -> list[dict[str, Any]]:
         "description": "Character offset from next_result_call (with matching result_sha256)."}
       properties["result_view"] = {
         "type": "string",
-        "enum": ["auto", "page", "summary", "file"],
+        "enum": ["auto", "page", "summary", "file", "trace"],
         "default": "auto",
         "description": (
-          "auto avoids repeat echoes; page rereads; summary metadata only; "
+          "auto returns the report; page rereads; summary previews; trace returns a private log path; "
           "file exports full Markdown path."
         ),
       }
@@ -475,6 +475,8 @@ def hook(payload: dict[str, Any]) -> dict[str, Any]:
   settled: set[str] = set()
   for job_id in candidates:
     reconciled = service.reconcile(job_id)
+    if warning := delivery.claim_parent_deadline(reconciled, session_id, "claude"):
+      notes.append(delivery.parent_deadline_notice(job_id, session_id, warning))
     note = delivery.notice(job_id, force=event == "SessionStart")
     if note:
       notes.append(note)

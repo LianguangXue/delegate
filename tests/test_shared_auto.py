@@ -105,6 +105,38 @@ class SharedAutoTests(unittest.TestCase):
                     workflow="gate-review")
       catalog.assert_not_called()
 
+  def test_implicit_workflow_routes_the_same_through_cli_mcp_and_plan(self) -> None:
+    cfg = st.config()
+    cfg["providers"]["antigravity"]["enabled"] = True
+    cfg["agents"]["agy-advisor"].update(enabled=True, automatic=True, automatic_workflows=["copy-ux", "dual-plan"])
+    st.write("config.json", cfg)
+    service.control("s", "on", agents=["agy-advisor", "codex-reviewer"])
+    Path(self.tmp.name, "copy.md").write_text("fixture")
+    profile = {"kind":"documentation", "scope":"bounded", "risk":"medium", "uncertainty":"low", "validation":"inspection"}
+    task = "Evaluate the microcopy and UX wording in this guide."
+    def catalog(name: str, **kwargs) -> dict:
+      return self.codex if name == "codex" else {"models":["gemini-4-carbon-medium"], "efforts":["medium"]}
+    with patch("service.catalog", side_effect=catalog), patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())), \
+         patch.dict(os.environ), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+      planned = service.plan_task("s", work_item="planned", task_hint=task, task_profile=profile,
+                                  cwd=self.tmp.name, required_files=["copy.md"])
+      self.assertEqual(planned["workflow"], "copy-ux")
+      mcp = delegate.dispatch("delegate_run", {"session_id":"s", "task":task, "acceptance":"Check copy",
+        "rationale":"Read only", "cwd":self.tmp.name, "agent":"auto", "model":"auto", "effort":"auto",
+        "work_item":"mcp-copy", "required_files":["copy.md"], "task_profile":profile})
+      code = cli.main(["ask", "auto", task, "--work-item","cli-copy","--cwd", self.tmp.name, "--host","claude",
+                       "--session-id","s", "--task-profile",json.dumps(profile), "--files","copy.md","--background"],
+                      delegate.dispatch, delegate.tool_list)
+      self.assertEqual(code, 0)
+      other = st.job(st.session("s")["jobs"][-1])
+    for j in (mcp, other):
+      self.assertEqual((j["workflow"], j["agent"], j["route_origin"]), ("copy-ux", "agy-advisor", "cross_backend_plan"))
+      self.assertEqual(j["selection"]["providers_compared"], planned["route_comparison"]["providers_compared"])
+    with patch("service.catalog") as lookup, self.assertRaisesRegex(ValueError, "blind_context=True"):
+      service.run("s","auto","auto","auto","Architecture second opinion","check","Read",self.tmp.name,
+                  context="My draft plan goes here",task_profile={**profile,"kind":"architecture"})
+    lookup.assert_not_called()
+
   def test_worker_history_can_inform_plan_when_parent_meter_is_missing(self) -> None:
     service.control("s", "on", agents=["codex-reviewer"])
     history = {"fixture": {"category": "review", "complexity": "standard", "parent_share": None,

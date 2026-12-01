@@ -1,5 +1,8 @@
 """Complete review delivery and model-free waiting must agree with Stop and collection."""
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
+from typing import Any
 from unittest.mock import patch
 import json
 import io
@@ -15,7 +18,9 @@ sys.path.insert(0, str(SCRIPTS))
 import accounting as ac
 import completion
 import delegate
+import delivery
 import lifecycle
+import persistent_tasks
 import result_delivery
 import rewake
 import service
@@ -49,6 +54,66 @@ class DeliveryFixture(unittest.TestCase):
 
 
 class ResultPageTests(DeliveryFixture):
+  def test_final_report_preview_trace_and_delivery_have_distinct_proofs(self) -> None:
+    messages = {}
+    for key, phase, text in [("a","commentary","Working on the task"),("b","partial_answer","Interim hypothesis"),
+                              ("c","final_answer","Final evidence " * 600)]:
+      result_delivery.add_agent_message(messages, {"type":"agentMessage","id":key,"phase":phase,"text":text})
+    result_delivery.add_agent_message(messages, {"type":"agentMessage","id":"c","text":"Final evidence " * 600})
+    data = result_delivery.codex_report("jfixture",messages,"completed")
+    st.update_job("jfixture",**data)
+    for wrong in ("trace","summary"):
+      with self.assertRaisesRegex(ValueError,"another session"):
+        service.jobs("other","result","jfixture",result_view=wrong)
+    trace = service.jobs("s","result","jfixture",result_view="trace")
+    self.assertTrue(trace["trace_available"])
+    self.assertEqual([m["phase"] for m in json.loads(Path(trace["trace_file"]).read_text())["messages"]],
+                     ["commentary","partial_answer","final_answer"])
+    preview = service.jobs("s","result","jfixture",result_view="summary")
+    self.assertEqual(preview["summary_text"],("Final evidence " * 600)[:1200])
+    self.assertTrue(preview["summary_truncated"])
+    self.assertFalse(preview["result_delivery_complete"])
+    self.assertIsNone(st.job("jfixture").get("collected_at"))
+    canonical = service.jobs("s","result","jfixture")
+    self.assertEqual(canonical["result"],"Final evidence " * 600)
+    self.assertTrue(canonical["result_delivery_complete"])
+
+  def test_terminal_snapshot_restores_order_after_a_missing_event(self) -> None:
+    streamed = {"only-streamed": ("commentary", "inspect"), "second": ("final_answer", "Conclusion 2")}
+    snapshot = [{"type":"agentMessage", "id":"first", "phase":"final_answer", "text":"Conclusion 1"},
+                {"type":"agentMessage", "id":"second", "text":""}]
+    messages = result_delivery.merge_turn_messages(streamed, snapshot)
+    report = result_delivery.codex_report("jfixture", messages, "completed")
+    self.assertEqual(report["result"], "Conclusion 1\n\nConclusion 2")
+    self.assertEqual(list(messages), ["only-streamed", "first", "second"])
+
+  def test_transport_failure_preserves_delivered_partial_messages(self) -> None:
+    with self.assertRaisesRegex(TimeoutError, "turn/interrupt"):
+      with result_delivery.capture_messages("jfixture") as messages:
+        result_delivery.add_agent_message(messages, {"type":"agentMessage","id":"m","text":"Completed first stage"})
+        raise TimeoutError("turn/interrupt timed out")
+    job = st.job("jfixture")
+    self.assertEqual(job["result"], "Completed first stage")
+    self.assertNotIn("collected_at", job)
+    self.assertEqual(job["report_source"], "all_agent_messages")
+
+  def test_unphased_interrupted_and_failed_trace_writes_keep_every_message(self) -> None:
+    for messages,status in [({"a":(None,"first"),"b":(None,"last")},"completed"),
+                            ({"a":("commentary","first"),"b":("final_answer","last")},"timed_out"),
+                            ({"a":("commentary","first"),"b":("final_answer","last")},"completed")]:
+      with patch("storage.write",side_effect=OSError("fixture")):
+        report=result_delivery.codex_report("jfixture",messages,status)
+      self.assertEqual(report["result"],"first\n\nlast")
+      self.assertEqual(report["report_source"],"all_agent_messages")
+    self.assertFalse(service.jobs("s","result","jfixture",result_view="trace")["trace_available"])
+    self.assertIsNone(st.job("jfixture").get("collected_at"))
+
+  def test_agy_native_conversation_does_not_break_terminal_notice(self) -> None:
+    st.update_job("jfixture", provider={"kind":"antigravity"}, cli_session="native-id")
+    with patch("completion.parent_mode", return_value="interactive"), patch("handoff.sync"):
+      self.assertTrue(rewake.watch({"session_id":"s","tool_name":"mcp__delegate__delegate_run",
+                                  "tool_response":{"id":"jfixture","status":"completed"}}))
+
   def test_normal_twelve_finding_review_is_complete_without_old_eight_k_cut(self) -> None:
     text = "\n".join(f"Finding {i}: " + "evidence " * 100 for i in range(1, 13))
     st.update_job("jfixture", result=text)
@@ -250,6 +315,221 @@ class NotificationTests(DeliveryFixture):
     self.assertIsNone(st.job("jfixture").get("collected_at"))
     self.assertTrue(self.stop())
     self.assertEqual(notice["next_result_call"]["arguments"]["job_id"], "jfixture")
+
+  def deadline_fixture(self, **overrides: Any) -> dict[str, Any]:
+    fields = {"status": "running", "phase": "executing", "timeout_seconds": 3600,
+      "created_at": 990, "execution_started_at": 1000, "finished_at": None, "runtime_control_version": 1,
+      "inference_identity": self.job["worker_identity"], "task": "private full task text",
+      "computation_progress": {"status": "unreadable", "observed_at": 3650},
+      "progress_checkpoint": {"completed": 4, "total": 12, "recorded_at": 3600},
+      "wait_checkpoint": {"note": "private resume note with Bearer fixture-secret", "recorded_at": 3640,
+        "artifact": {"file": "partial.json", "bytes": 123, "saved_at": 3640, "saved_path": "/private"}}}
+    return st.update_job("jfixture", **(fields | overrides))
+
+  def test_parent_deadline_boundary_and_public_snapshot_do_not_claim(self) -> None:
+    job = self.deadline_fixture()
+    with patch("delivery.time.time", return_value=3699.999):
+      self.assertIsNone(delivery.claim_parent_deadline(job, "s", "claude"))
+      self.assertNotIn("parent_deadline_warning", service.jobs("s", "status", "jfixture"))
+    with patch("delivery.time.time", return_value=3700):
+      preview = service.jobs("s", "status", "jfixture")["parent_deadline_warning"]
+      self.assertEqual(preview["remaining_seconds"], 900)
+      self.assertEqual(preview["deadline_at"], 4600)
+      self.assertEqual(preview["last_progress"], {"completed": 4, "total": 12, "observed_at": 3600})
+      self.assertEqual(preview["checkpoints"]["wait_checkpoint"], {"recorded_at": 3640, "note_available": True,
+        "artifact": {"file": "partial.json", "bytes": 123, "saved_at": 3640}})
+      self.assertNotIn("parent_deadline_warning", st.job("jfixture"))
+      claimed = delivery.claim_parent_deadline(job, "s", "claude")
+      self.assertEqual(claimed, preview | {"claimed_at": 3700})
+      self.assertEqual(service.jobs("s", "status", "jfixture")["parent_deadline_warning"], claimed)
+    with patch("delivery.time.time", return_value=3701):
+      updated = delivery.parent_deadline_status(st.job("jfixture"))
+      self.assertEqual((updated["claimed_at"], updated["remaining_seconds"]), (3700, 899))
+      self.assertIsNone(delivery.parent_deadline_status({**st.job("jfixture"), "status":"completed"}))
+    note = delivery.parent_deadline_notice("jfixture", "s", claimed)
+    for part in ("1970-01-01T01:16:40+00:00", "delegate_job status", "extend_seconds", "delegate_job watch", "partial.json"):
+      self.assertIn(part, note)
+    for part in ("private full task text", "fixture-secret", "/private"):
+      self.assertNotIn(part, note)
+
+  def test_parent_deadline_silent_for_inactive_short_and_unbounded_jobs(self) -> None:
+    cases = [{"status": status} for status in ("queued", "cancelling", "cancelled", "completed", "orphaned", "archiving")]
+    cases += [{"execution_started_at": None}, {"phase": "turn/start"}, {"cancel_requested": True},
+      {"execution_finished_at": 3750}, {"finished_at": 3750}, {"inference_identity": {**self.job["worker_identity"], "start": "recycled"}},
+      {"timeout_seconds": 3599}, {"timeout_seconds": 0}]
+    with patch("delivery.time.time", return_value=3800):
+      for case in cases:
+        with self.subTest(case=case):
+          job = self.deadline_fixture(cancel_requested=False, execution_finished_at=None)
+          job = st.update_job(job["id"], **case)
+          self.assertIsNone(delivery.claim_parent_deadline(job, "s", "claude"))
+          self.assertNotIn("parent_deadline_warning", st.job("jfixture"))
+    job = self.deadline_fixture(cancel_requested=False, execution_finished_at=None)
+    for now in (4600, 4601):
+      with patch("delivery.time.time", return_value=now):
+        self.assertIsNone(delivery.claim_parent_deadline(job, "s", "claude"))
+    with patch("delivery.time.time", return_value=4599.999):
+      self.assertIsNotNone(delivery.claim_parent_deadline(job, "s", "claude"))
+
+  def test_pending_hook_warns_once_and_retains_terminal_notification(self) -> None:
+    self.deadline_fixture()
+    payload = {"session_id": "s", "hook_event_name": "PostToolUse"}
+    with patch("delivery.time.time", return_value=3699.9):
+      self.assertEqual(delegate.hook(payload), {})
+    with patch("delivery.time.time", return_value=3700):
+      context = delegate.hook(payload).get("hookSpecificOutput", {}).get("additionalContext", "")
+      self.assertIn("is still running. Its deadline is", context)
+      self.assertEqual(delegate.hook(payload), {})
+      st.update_job("jfixture", status="completed")
+      self.assertIn("completion-jfixture", delegate.hook(payload)["hookSpecificOutput"]["additionalContext"])
+    self.assertIsNone(st.job("jfixture").get("collected_at"))
+
+  def test_parent_deadline_rechecks_cancellation_under_lock(self) -> None:
+    snapshot = self.deadline_fixture()
+    st.update_job("jfixture", cancel_requested=True)
+    with patch("delivery.time.time", return_value=3700):
+      self.assertIsNone(delivery.claim_parent_deadline(snapshot, "s", "claude"))
+    self.assertNotIn("parent_deadline_warning", st.job("jfixture"))
+
+  def test_parent_deadline_deduplicates_hook_rewake_and_background_wait(self) -> None:
+    self.deadline_fixture()
+    hook = {"session_id": "s", "hook_event_name": "PostToolUse"}
+    rewake_payload = {**hook, "tool_name": "mcp__x__delegate_job", "tool_input": {"action": "watch"},
+      "tool_response": {"id": "jfixture", "status": "running"}}
+    waiter = {"session_id": "s", "job_id": "jfixture", "background": True}
+    claim = delivery.claim_parent_deadline
+    ready, decided = Barrier(3, timeout=15), Barrier(3, timeout=15)
+    stderr = io.StringIO()
+
+    def overlap(job: dict[str, Any], sid: str, host: str) -> dict[str, Any] | None:
+      ready.wait()
+      result = claim(job, sid, host)
+      decided.wait()
+      return result
+
+    def finish(_: float) -> None:
+      st.update_job("jfixture", status="completed")
+
+    with patch("delivery.time.time", return_value=3700), patch("delivery.claim_parent_deadline", side_effect=overlap), \
+        patch("completion.time.sleep", side_effect=finish), patch("rewake.sys.stderr", stderr), ThreadPoolExecutor(3) as pool:
+      sync, async_hook, background = (pool.submit(fn, args) for fn, args in
+        ((delegate.hook, hook), (rewake.watch, rewake_payload), (completion.wait, waiter)))
+      sync_result, background_result = sync.result(), background.result()
+      async_hook.result()
+      text = json.dumps(sync_result) + stderr.getvalue() + json.dumps(background_result)
+    self.assertEqual(text.count("is still running. Its deadline is"), 1)
+    self.assertEqual(st.job("jfixture")["parent_deadline_warned_deadlines"], [4600])
+    self.assertIsNone(st.job("jfixture").get("collected_at"))
+
+  def test_parent_deadline_rearms_on_extension_and_keeps_terminal_rewake(self) -> None:
+    self.deadline_fixture()
+    config = st.config()
+    st.write("config.json", config | {"max_timeout_seconds": 7200})
+    payload = {"session_id": "s", "tool_name": "mcp__x__delegate_job", "tool_input": {"action": "watch"},
+      "tool_response": {"id": "jfixture", "status": "running"}}
+    stderr = io.StringIO()
+    with patch("delivery.time.time", return_value=3700), patch("rewake.sys.stderr", stderr):
+      self.assertTrue(rewake.watch(payload))
+      service.jobs("s", "runtime", "jfixture", timeout_seconds=3600)
+      self.assertIsNone(delivery.claim_parent_deadline(st.job("jfixture"), "s", "claude"))
+      result = service.jobs("s", "extend", "jfixture", extend_seconds=500)
+      self.assertNotIn("parent_deadline_warning", result)
+    extended = {**payload, "tool_input": {"action": "extend"}}
+    with patch("delivery.time.time", return_value=4200), patch("rewake.sys.stderr", stderr):
+      self.assertTrue(rewake.watch(extended))
+      self.assertEqual(st.job("jfixture")["parent_deadline_warned_deadlines"], [4600, 5100])
+      service.jobs("s", "runtime", "jfixture", timeout_seconds=3600)
+      self.assertIsNone(delivery.claim_parent_deadline(st.job("jfixture"), "s", "claude"))
+      self.assertIsNone(st.job("jfixture").get("collected_at"))
+      st.update_job("jfixture", status="completed")
+      self.assertTrue(rewake.watch(payload))
+    self.assertEqual(stderr.getvalue().count("is still running"), 2)
+    self.assertIn("completion-jfixture", stderr.getvalue())
+    self.assertTrue(service.jobs("s", "result", "jfixture")["result_delivery_complete"])
+
+  def test_native_background_warning_and_rewatch_preserve_foreground_wait(self) -> None:
+    self.deadline_fixture()
+    sid = "s"
+    st.save_session(sid, st.session(sid) | {"host_kind": "codex"})
+    payload = {"session_id": sid, "job_id": "jfixture"}
+    with patch("delivery.time.time", return_value=3700), patch.dict(os.environ, {"DELEGATE_CALLER_HOST": "codex"}):
+      def finish(_: float) -> None:
+        self.assertNotIn("parent_deadline_warning", st.job("jfixture"))
+        st.update_job("jfixture", status="completed")
+
+      with patch("completion.time.sleep", side_effect=finish):
+        self.assertEqual(completion.wait(payload)["status"], "completed")
+      self.deadline_fixture()
+      warning = completion.wait({**payload, "background": True})
+      self.assertEqual(warning["status"], "running")
+      self.assertFalse(warning["needs_result"])
+      self.assertNotIn("next_result_call", warning)
+      self.assertIn("parent_deadline_warning", warning)
+      self.assertEqual(service.jobs(sid, "status", "jfixture")["completion"]["wait_command"], "delegate-agent wait codex")
+      with patch("completion.time.sleep", side_effect=lambda _: st.update_job("jfixture", status="completed")):
+        terminal = completion.wait({**payload, "background": True})
+      self.assertTrue(terminal["needs_result"])
+      self.assertEqual(terminal["next_result_call"]["arguments"]["job_id"], "jfixture")
+
+  def test_parent_deadline_respects_host_session_and_subagent_ownership(self) -> None:
+    job = self.deadline_fixture()
+    st.save_session("s", st.session("s") | {"host_kind": "codex"})
+    payload = {"session_id": "s", "hook_event_name": "PostToolUse", "tool_name": "mcp__x__delegate_job",
+      "tool_input": {"action": "watch"}, "tool_response": {"id": "jfixture", "status": "running"}}
+    with patch("delivery.time.time", return_value=3700):
+      self.assertIsNone(delivery.claim_parent_deadline(job, "another", "codex"))
+      self.assertFalse(rewake.watch(payload))
+      self.assertNotIn("is still running", str(delegate.hook(payload)))
+      with self.assertRaisesRegex(ValueError, "host conversation"):
+        completion.wait({"session_id": "s", "job_id": "jfixture", "background": True})
+      st.save_session("s", st.session("s") | {"host_kind": "claude"})
+      self.assertFalse(rewake.watch(payload | {"session_id": "another"}))
+      self.assertFalse(rewake.watch(payload | {"agent_id": "subagent"}))
+      self.assertEqual(delegate.hook(payload | {"agent_id": "subagent"}), {})
+    self.assertNotIn("parent_deadline_warning", st.job("jfixture"))
+
+  def test_native_background_loop_wait_can_signal_without_consuming_completion(self) -> None:
+    job = self.deadline_fixture(loop_id="lfixture")
+    state = st.session("s")
+    st.save_session("s", {**state, "host_kind": "codex"})
+    st.write("loop-lfixture.json", {"id":"lfixture", "session_id":"s", "task_id":job["task_id"],
+             "status":"running","requested":"run","current_job":"jfixture","event_seq":2,"ack_seq":2,
+             "controller_identity": job["worker_identity"]})
+    payload = {"loop_id":"lfixture", "session_id":"s", "after":2, "background":True}
+    with patch.dict(os.environ, {"DELEGATE_CALLER_HOST":"codex"}), patch("delivery.time.time",return_value=3700):
+      warning = persistent_tasks.wait(payload)
+      self.assertEqual(warning["parent_deadline_warning"]["deadline_at"],4600)
+      self.assertEqual(warning["next_wait_stdin"],payload)
+      self.assertIsNone(st.job("jfixture").get("collected_at"))
+      persistent_tasks.event("lfixture","awaiting_review","fixture completed")
+      self.assertEqual(persistent_tasks.wait(payload)["status"],"awaiting_review")
+
+  def test_loop_rewake_advisory_preserves_supervision_sequence(self) -> None:
+    job = self.deadline_fixture(loop_id="lfixture")
+    st.write("loop-lfixture.json", {"id": "lfixture", "status": "running", "requested": "run", "session_id": "s",
+      "current_job": "jfixture", "event_seq": 4, "ack_seq": 4, "controller_identity": job["worker_identity"]})
+    payload = {"session_id": "s", "tool_name": "mcp__x__delegate_loop",
+      "tool_input": {"session_id": "s", "loop_id": "lfixture", "action": "watch"},
+      "tool_response": {"id": "lfixture", "status": "running", "notice_after": 4}}
+    stderr = io.StringIO()
+    now = 3300
+
+    def advance(_: float) -> None:
+      nonlocal now
+      now = 3600 if now < 3600 else 3700
+
+    with patch("delivery.time.time", side_effect=lambda: now), patch("rewake.sys.stderr", stderr), \
+        patch("persistent_tasks.time.monotonic", side_effect=lambda: now - 3300), \
+        patch("persistent_tasks.time.sleep", side_effect=advance):
+      self.assertTrue(rewake.watch(payload))
+      self.assertEqual(now, 3700)
+      self.assertEqual(persistent_tasks.load("lfixture")["event_seq"], 4)
+      self.assertEqual(persistent_tasks.load("lfixture")["ack_seq"], 4)
+      self.assertIsNone(delivery.claim_parent_deadline(st.job("jfixture"), "s", "claude"))
+      persistent_tasks.event("lfixture", "awaiting_review", "A step needs review")
+      self.assertTrue(rewake.watch(payload))
+    self.assertIn("delegate_loop watch for lfixture", stderr.getvalue())
+    self.assertIn("persistent-lfixture-5", stderr.getvalue())
 
 
 if __name__ == "__main__":

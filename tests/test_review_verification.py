@@ -1,7 +1,8 @@
 """Independent report acceptance and subject findings, with disposable state and no inference."""
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+import os
 import io
 import json
 
@@ -95,6 +96,30 @@ class ReviewVerificationTests(DeliveryFixture):
       service.jobs("s", "verify", "jfixture", verdict="accepted", evidence="Inspected partial output")
     self.assertFalse(self.samples()[self.task["id"]]["rows"][0]["accepted"])
     self.assertNotEqual((optimizer.work_state(self.task, "gate") or {}).get("action"), "reuse")
+
+  def test_followup_coordinates_preserve_subject_and_cap_under_registration_lock(self) -> None:
+    service.control("s","on",agents=["codex-reviewer"])
+    service.jobs("s","result","jfixture")
+    first = service.jobs("s","verify","jfixture",verdict="accepted",subject_verdict="needs-work",evidence="Found discrepancy")
+    suggested = first["review_followup"]["arguments"]
+    self.assertEqual(suggested["work_item"], "gate")
+    args = dict(suggested, task="Check revised output",acceptance="Verify round-one findings",rationale="Revised fixture")
+    with patch("service.catalog",return_value={"models":[{"model":"gpt-6.2-sol","supportedReasoningEfforts":[{"reasoningEffort":"high"}]}]}), \
+         patch("service.quota",return_value={"status":"unknown"}),patch("service.subprocess.Popen",return_value=Mock(pid=os.getpid())) as spawn:
+      for changes in ({"work_item":"gate-r2"}, {"session_id":"other"}, {"operation":"write"}, {"cwd":"/"}):
+        with self.assertRaises(ValueError):
+          service.run(**{**args, **changes})
+      spawn.assert_not_called()
+      second = service.run(**args)
+      self.assertEqual((second["work_item"],second["review_round_number"],second["review_of"]),("gate",2,"jfixture"))
+      st.update_job(second["id"],status="completed",worker_identity=None,collected_at=1,review="accepted",subject_verdict="needs-work")
+      third = service.run(**{**args,"review_of":second["id"]})
+      self.assertEqual(third["action"],"escalate_to_user")
+      self.assertEqual(spawn.call_count,1)
+      self.assertEqual(service.jobs("s","result",second["id"],result_view="summary")["review_followup"]["action"],"escalate_to_user")
+    state = st.session("s"); state.pop("active_task"); st.save_session("s",state)
+    with self.assertRaisesRegex(ValueError,"original open task"):
+      service.run(**args)
 
   def test_cli_verify_forwards_both_verdicts_and_requires_evidence(self) -> None:
     args = ["verify", "jfixture", "--session-id", "s", "--verdict", "accepted", "--subject-verdict", "blocked"]

@@ -14,6 +14,7 @@ import uuid
 
 import accounting as ac
 import attempts
+import delivery
 import runtime_image
 import source_inputs
 import runtime
@@ -166,7 +167,7 @@ def gate(loop: dict[str, Any], name: str, stop: bool = False) -> str | None:
 def validate_spec(session_id: str, spec: dict[str, Any], one_shot: bool, mode: str) -> list[str]:
   """Validate bounded user intent, without querying models/accounts or inferring commit permission."""
   import service
-  forbidden = {"session_id", "resume_job", "work_item", "plan_id", "one_shot", "wait_seconds", "background", "notify",
+  forbidden = {"session_id", "resume_job", "review_of", "work_item", "plan_id", "one_shot", "wait_seconds", "background", "notify",
                "await_completion", "allow_commit", "commit_message", "commit_paths"}
   if not isinstance(spec, dict) or forbidden & set(spec):
     raise ValueError("run_spec uses normal task/model/effort/cwd fields; no session/resume/work-item/commit overrides")
@@ -218,7 +219,7 @@ def describe(loop: dict[str, Any]) -> dict[str, Any]:
   summary = service.summary(current) if current else {}
   public_child = {k: v for k, v in summary.items() if k in {
     "id", "agent", "model", "effort", "status", "review", "subject_verdict", "error", "runtime", "attempt",
-    "record_path", "job_runtime_version"}}
+    "record_path", "job_runtime_version", "parent_deadline_warning"}}
   if public_child.get("error") and len(str(public_child["error"])) > 2000:
     public_child.update(error=str(public_child["error"])[:2000], error_truncated=True)
   host = st.session(loop["session_id"]).get("host_kind", "claude")
@@ -457,9 +458,14 @@ def notice(loop: dict[str, Any], force: bool = False) -> str:
     "; no goal was automatically accepted.")
 
 
-def wait(payload: dict[str, Any]) -> dict[str, Any]:
+def wait(payload: dict[str, Any], *, claude_rewake: bool = False) -> dict[str, Any]:
   """Wait for the next durable supervision event in code; no inference or acknowledgement."""
   sid, lid = payload["session_id"], payload["loop_id"]
+  background = payload.get("background", False)
+  if type(background) is not bool:
+    raise ValueError("loop-wait background must be a boolean")
+  if background:
+    hosts.check(payload)
   after = payload.get("after", 0)
   if type(after) is not int or after < 0:
     raise ValueError("after must be a non-negative event sequence")
@@ -479,6 +485,18 @@ def wait(payload: dict[str, Any]) -> dict[str, Any]:
     starting = loop.get("controller_starting") or {}
     if loop["status"] not in IDLE and not alive(controller) and not alive(starting.get("child")) and not alive(starting.get("launcher")):
       return {"id": lid, "session_id": sid, "status": "controller_lost", "next_action": "delegate_loop recover; existing child will be adopted, not replayed"}
+    current = None
+    if (claude_rewake or background) and loop["status"] not in IDLE and loop.get("requested") != "cancel":
+      current = child(loop)
+      if current and (warning := delivery.claim_parent_deadline(current, sid, "claude" if claude_rewake else hosts.caller_host())):
+        return {"id": lid, "session_id": sid, "status": "running", "current_job": current["id"],
+                "parent_deadline_warning": warning, "event_seq": loop.get("event_seq", 0),
+                "notification": delivery.parent_deadline_notice(current["id"], sid, warning),
+                "next_wait_stdin": dict(payload)}
+    if time.monotonic() >= deadline and current and "timeout_seconds" not in payload and (
+        current["status"] in {"queued", "running"} and not current.get("cancel_requested")
+        and not current.get("execution_finished_at") and current.get("timeout_seconds", 0) >= runtime.PARENT_WARNING_MIN_RUNTIME):
+      deadline = time.monotonic() + timeout_seconds
     if time.monotonic() >= deadline:
       return {"id": lid, "session_id": sid, "event_seq": loop.get("event_seq", 0),
         "status": "timeout", "current_job": loop.get("current_job"),
@@ -522,7 +540,7 @@ def watch(payload: dict[str, Any]) -> bool:
   if not isinstance(lid, str) or not lid.startswith("l"):
     return False
   loop = load(lid)
-  if loop["session_id"] != sid:
+  if loop["session_id"] != sid or st.session(sid).get("host_kind", "claude") != "claude":
     return False
   with st.coordination_files("loop-rewake-" + st.key(lid)) as streams:
     try:
@@ -530,9 +548,13 @@ def watch(payload: dict[str, Any]) -> bool:
     except BlockingIOError:
       return False
     after = (response or {}).get("notice_after", loop.get("ack_seq", 0))
-    notification = wait({"session_id": sid, "loop_id": lid, "after": after})
+    notification = wait({"session_id": sid, "loop_id": lid, "after": after}, claude_rewake=True)
     if notification["status"] == "timeout":
       return False
+    if warning := notification.get("parent_deadline_warning"):
+      note = delivery.parent_deadline_notice(notification["current_job"], sid, warning)
+      print(note + f" To continue loop supervision, call delegate_loop watch for {lid}.", file=sys.stderr, flush=True)
+      return True
     if notification["status"] == "controller_lost":
       print("Persistent controller stopped; inspect/recover " + lid + ". No model was automatically replayed.", file=sys.stderr, flush=True)
       return True
@@ -663,6 +685,8 @@ def manage(session_id: str, action: str = "list", loop_id: str = "", mode: str =
         return {**describe(loop), "recovery": "Reattached existing controller; no model replay"}
       raise ValueError("Controller is still supervising/settling; pause and wait for its exit before changing steps")
     if action in {"advance", "retry"}:
+      if job_id and (not current or current["id"] != job_id):
+        raise ValueError("Loop child changed; inspect the current step before continuing")
       if current and (current["status"] in ACTIVE or alive(current.get("worker_identity")) or group_running(current.get("backend_identity"))):
         raise ValueError("Current child has not stopped; supervise/cancel before advancing")
       step_verdict = _step_subject_verdict(loop, current)

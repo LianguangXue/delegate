@@ -8,7 +8,9 @@ accepted it. See the [bundled CLI guide](../plugins/delegate/skills/delegate/ref
 
 Verify never echoes report text. Default `result_view="auto"` returns new text once,
 then compact receipts with continuation and reread handles when text was already
-returned. `page` explicitly rereads; `summary` is metadata-only and does not collect.
+returned. `page` explicitly rereads the report. `summary` returns its first 1,200 characters with a truncation flag and the full-result handle. Previewing it leaves the delivery proof untouched.
+
+For successful Codex turns, the canonical report contains the messages explicitly marked `final_answer`. If other assistant messages were present, `delegate-agent result JOB --session-id SID --view trace` returns the path of a private JSON artifact containing the ordered assistant messages and their phases. Only report pages or full report export count toward collection. Older reports, turns without an explicit final answer, and interrupted turns keep all available assistant text. Existing report hashes remain valid.
 
 To record already-inspected successful children without closing their parent task, use
 `delegate_task(action="update", task_id=..., accepted_jobs=[...], evidence=...)`.
@@ -114,3 +116,9 @@ by the new collection hook when it observes the truncated response; old hooks ca
 gain this behavior retroactively.
 
 Claude documents [asyncRewake notifications and headless teardown limits](https://code.claude.com/docs/en/hooks#run-hooks-in-the-background).
+
+## Parent deadline advisory
+
+When a running job with a finite budget of at least one hour enters its last 15 minutes, an owning Claude hook or native background waiter can deliver one advisory for that deadline. `delegate_job status` exposes the current `parent_deadline_warning` while eligible. It includes the absolute deadline, the last **observed** progress and checkpoint availability. A progress timestamp can predate the current wait.
+
+An async Claude hook wakes the parent; the parent can call `delegate_job watch` again or extend the job. A native `delegate-agent wait HOST` with `background=true` can return a nonterminal response with `status="running"` and `next_wait_stdin`. Start the same background waiter with that payload to receive completion. Foreground waits still run until termination. A longer deadline can produce a new advisory on entering its own warning window. Persistent Claude loops can re-arm with `delegate_loop watch`. Native parents may use `loop-wait HOST` with `background=true` and their last event sequence, or monitor the individual child. A caller-supplied loop wait timeout remains binding. A closed host session cannot receive a live background wake. The worker's separate final checkpoint warning retains its short lead time.

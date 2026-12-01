@@ -15,6 +15,7 @@ import time
 import uuid
 
 import storage as st
+import advisory
 from codex_rpc import CodexRPC, models
 from lifecycle import ACTIVE, alive, identity, reconcile, cancel_orphan, group_running, has_active_group
 import budget
@@ -35,6 +36,7 @@ import dispatch_policy
 import runtime_gate
 import result_delivery
 import completion
+import delivery
 import routing_policy as policy
 import input_contract
 import persistent_tasks
@@ -386,6 +388,7 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
               "claude-subagents-v27-0",
               "agy-worker-v28-0",
               "review-subject-verdict", "cross-backend-ask-auto", "native-wait-checkpoints", "git-admission",
+              "parent-deadline-notice", "phased-codex-report", "review-lineage", "effective-workflow",
               "advisory-dispatch-v28-0",
             ],
             "identity": server_identity(),
@@ -620,10 +623,10 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
   """Return compact public job information without repeatedly sending task context."""
   fields = (
     "id", "session_id", "agent", "provider_name", "model", "effort", "rationale", "status",
-    "task_id", "work_item", "plan_id", "complexity", "category", "permissions", "writable_roots",
+    "task_id", "work_item", "review_round_number", "review_of", "plan_id", "route_origin", "complexity", "category", "permissions", "writable_roots",
     "workflow", "blind_context", "review_gate", "estimated_lines", "blind_context_warning",
     "created_at", "finished_at", "cwd", "source_cwd", "thread_id", "turn_id", "error", "result",
-    "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
+    "report_source", "trace_message_count", "trace_storage_failed", "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
     "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "allow_commit",
     "git_commit", "runtime_image", "timeout_warning", "workspace_setup", "recovery",
     "await_completion", "delivery_check", "execution_environment", "selection", "source_inputs",
@@ -657,6 +660,8 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
     output["shutdown_observation"]["processes_omitted_from_summary"] = max(0, observation.get("live_child_count", 0) - 8)
     output["shutdown_observation"]["detail_action"] = "delegate_job inspect"
   output["runtime"] = runtime.observe(value)
+  if warning := delivery.parent_deadline_status(value):
+    output["parent_deadline_warning"] = warning
   output["background"] = not value.get("await_completion", True)
   if value.get("completion_mode") == "notify" or value.get("completion_waiters"):
     output["completion_mode"] = value.get("completion_mode", "wait")
@@ -842,7 +847,7 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
         permissions: str = "auto", writable_roots: list[str] | None = None,
         network_access: bool | None = None, workflow: str = "auto",
         blind_context: bool = False, review_gate: bool = False,
-        estimated_lines: int | None = None, progress_file: str | None = None) -> dict[str, Any]:
+        estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None) -> dict[str, Any]:
   """Dispatch under the resume guard, then wait without blocking worker archival.
 
   Args:
@@ -889,6 +894,7 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
     review_gate: Enforce 2-tier BLOCKING vs ADVISORY review rubric.
     estimated_lines: Optional estimated diff line count.
     progress_file: Optional cwd-relative output manifest for no-inference progress monitoring.
+    review_of: A prior job whose outstanding findings the current revision addresses.
 
   Returns:
     Job receipt, planner decision, or collected result dictionary.
@@ -931,7 +937,7 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
           snapshot_required_files: bool | None = None, permissions: str = "auto",
           writable_roots: list[str] | None = None, network_access: bool | None = None,
           workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
-          estimated_lines: int | None = None, progress_file: str | None = None) -> dict[str, Any]:
+          estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None) -> dict[str, Any]:
   """Start a delegated task via ``run()`` with optional workflow/blind/review-gate contracts.
 
   Args:
@@ -977,6 +983,7 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
     review_gate: Enforce 2-tier BLOCKING vs ADVISORY review rubric.
     estimated_lines: Optional estimated diff line count.
     progress_file: Optional cwd-relative output manifest for no-inference progress monitoring.
+    review_of: A prior job whose outstanding findings the current revision addresses.
 
   Returns:
     Job receipt, planner decision, or collected result dictionary.
@@ -1002,14 +1009,10 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         permissions: str = "auto", writable_roots: list[str] | None = None,
         network_access: bool | None = None, workflow: str = "auto",
         blind_context: bool = False, review_gate: bool = False,
-        estimated_lines: int | None = None, progress_file: str | None = None) -> dict[str, Any]:
+        estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None) -> dict[str, Any]:
   """Validate authorization and selection, then start a detached bounded worker."""
   st.key(session_id)
   workflow = _validate_advisory_args(workflow, blind_context, review_gate, estimated_lines)
-  if workflow == "dual-plan":
-    blind_context = True
-  if workflow == "gate-review":
-    review_gate = True
   launch = persistent_tasks.context(session_id)
   operation = optimizer.normalize_operation(operation)
   permissions = capabilities.normalize_permissions(permissions)
@@ -1028,6 +1031,37 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   output_files = input_contract.normalize(output_files, "output_files")
   if any(not isinstance(s, str) for s in (task, context, acceptance)) or len(task) + len(context) + len(acceptance) > 100000:
     raise ValueError("Task packet must be text up to 100000 characters; pass focused context")
+  if not required_declared:
+    required_files = input_contract.normalize(input_contract.discover(task + "\n" + context + "\n" + acceptance), "required_files")
+  selection_plan = st.read("plan-" + st.key(plan_id) + ".json", {}) if plan_id else {}
+  previous = st.job(resume_job) if resume_job else None
+  if previous and previous["session_id"] != session_id:
+    raise ValueError("Resume must use the same session")
+  if review_of is not None:
+    prior_review = st.job(st.key(review_of))
+    active_task = st.session(session_id).get("active_task")
+    if (not active_task or active_task != prior_review.get("task_id")
+        or prior_review.get("session_id") != session_id or launch):
+      raise ValueError("review_of must belong to the original open task in this session")
+    work_item = optimizer.review_key(accounting.load(active_task), prior_review, session_id, work_item)
+    if (resume_job or operation != "read" or permissions not in {"auto", "read-only"} or writable_roots
+        or workflow not in {"auto", "gate-review"} or (Path(cwd).resolve() !=
+        Path(prior_review.get("source_cwd") or prior_review["cwd"]).resolve())):
+      raise ValueError("review_of requires a fresh read-only gate review in the original source cwd")
+    permissions, permissions_explicit, workflow = "read-only", True, "gate-review"
+  if selection_plan.get("workflow") and workflow not in {"auto", selection_plan["workflow"]}:
+    raise ValueError("Workflow differs from its plan; obtain a fresh plan")
+  blind_context = blind_context or bool(selection_plan.get("blind_context"))
+  review_gate = review_gate or bool(selection_plan.get("review_gate"))
+  if workflow == "auto" and selection_plan.get("workflow"):
+    workflow = selection_plan["workflow"]
+  if workflow == "auto" and previous:
+    workflow = previous.get("workflow", "auto")
+  if agent == "auto":
+    workflow = advisory.effective_workflow(workflow, task, task_profile or (previous or {}).get("task_profile"),
+                                           [*required_files, *output_files], blind_context=blind_context, review_gate=review_gate)
+  blind_context = blind_context or workflow == "dual-plan"
+  review_gate = review_gate or workflow == "gate-review"
   if blind_context:
     if resume_job:
       raise ValueError(
@@ -1045,8 +1079,6 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     "Large context passed with blind_context=True; ensure parent drafts were excluded"
     if (blind_context and len(context) > 4000) else None
   )
-  if not required_declared:
-    required_files = input_contract.normalize(input_contract.discover(task + "\n" + context + "\n" + acceptance), "required_files")
   if blind_context or review_gate:
     snippet = _contract_snippet(
       workflow, blind_context=blind_context, review_gate=review_gate,
@@ -1065,9 +1097,6 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   if type(one_shot) is not bool or type(await_completion) is not bool:
     raise ValueError("one_shot and await_completion must be booleans")
   cfg = st.config()
-  previous = st.job(resume_job) if resume_job else None
-  if previous and previous["session_id"] != session_id:
-    raise ValueError("Resume must use the same session")
   if previous and agent != "auto" and previous["agent"] != agent:
     raise ValueError("Resume must use the same session and role")
   if previous and task_profile is None:
@@ -1113,7 +1142,6 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         )
   capabilities.normalize(requirements)
   capabilities.validate_profile(execution_profile)
-  selection_plan = st.read("plan-" + st.key(plan_id) + ".json", {}) if plan_id else {}
   planned_progress = selection_plan.get("progress_file")
   if progress_file is None:
     progress_file = planned_progress
@@ -1294,6 +1322,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       raise ValueError("Resume cannot change execution profile/resource requirements; create a new task with explicit handoff")
   if model_cooldown(provider_name, model):
     raise ValueError("Model is temporarily at capacity; wait for the 60-second cooldown or choose another allowed model")
+  route_origin = "cross_backend_plan" if plan_id else "role_auto" if "auto" in (model, effort) else "fixed_pair"
   selection = selection_plan.get("route_comparison") or None
   if model == "auto" or effort == "auto":
     requested = {"model": model, "effort": effort}
@@ -1375,7 +1404,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
            "worktree": previous.get("worktree") if previous else None, "complexity": job_complexity, "category": job_category[:80], "id": job_id, "session_id": session_id, "await_completion": await_completion, "agent": agent, "role": copy.deepcopy(role),
            "provider_name": provider_name, "provider": copy.deepcopy(provider), "model": model, "effort": effort,
            "task": task, "context": context, "acceptance": acceptance, "rationale": rationale,
-           "selection": selection,
+           "selection": selection, "route_origin": route_origin, "review_of": review_of,
            "task_profile": task_profile, "task_assessment": assessment,
            "completion_mode": "notify" if notify else "wait",
            "escalate": escalate, "quality_escalation_from": last_attempt["id"] if last_attempt else None,
@@ -1425,7 +1454,7 @@ def _compact_job_item(value: dict[str, Any]) -> dict[str, Any]:
   item = {
     k: value[k]
     for k in (
-      "id", "session_id", "task_id", "work_item", "status", "agent",
+      "id", "session_id", "task_id", "work_item", "review_of", "review_round_number", "route_origin", "status", "agent",
       "provider_name", "model", "effort", "permissions", "review", "subject_verdict",
       "collected_at", "created_at", "finished_at",
     )
@@ -1457,7 +1486,10 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
   if value["session_id"] != session_id:
     raise ValueError("Job belongs to another session")
   if action == "status":
-    return summary(value)
+    status = summary(value)
+    if followup := result_delivery.review_followup(value):
+      status["review_followup"] = followup
+    return status
   if action == "watch":
     return summary(st.update_job(job_id, completion_mode="notify"))
   if action == "inspect":
@@ -1521,12 +1553,11 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
     thread_cleanup.archive(job_id)
     return result_delivery.receipt(st.job(job_id))
   if action == "result":
-    if result_view not in {"auto", "page", "summary", "file"}:
-      raise ValueError("result_view must be auto/page/summary/file; page explicitly rereads text, file exports the whole report")
+    if result_view not in {"auto", "page", "summary", "file", "trace"}:
+      raise ValueError("result_view must be auto/page/summary/file/trace; page explicitly rereads text, file exports the whole report")
     result_delivery.validate(result_offset, result_limit, result_sha256)
-    if result_view == "file":
-      if result_offset or result_sha256:
-        raise ValueError("file view exports the full current result; omit paging arguments")
+    if result_view in {"file", "trace", "summary"} and (result_offset or result_sha256):
+      raise ValueError("Use page for result paging; omit offset and digest on other views")
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 50:
       raise ValueError("wait_seconds must be 0..50")
     deadline = time.monotonic() + wait_seconds
@@ -1554,7 +1585,9 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
       return result_delivery.artifact(session_id, job_id)
     digest, ranges, complete = result_delivery.proof(value)
     if result_view == "summary":
-      return _with_wait_hint(result_delivery.receipt(value))
+      return _with_wait_hint(result_delivery.report_preview(value))
+    if result_view == "trace":
+      return _with_wait_hint(result_delivery.trace_receipt(value))
     if result_view == "auto" and not result_offset and not result_sha256 and ranges:
       return result_delivery.receipt(value, unchanged=True)
     result = summary(value, result=True)

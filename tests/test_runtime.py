@@ -1,5 +1,6 @@
 """Unbounded total runtime retains bounded control RPCs and observable cancellation."""
 import os
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -174,6 +175,23 @@ class RuntimeTests(unittest.TestCase):
     st.update_job('j',timeout_seconds=300)
     runtime.settings('j')
     self.assertEqual(runtime.observe(st.job('j'))['worker_applied_timeout_seconds'],300)
+
+  def test_codex_message_phases_from_a_realistic_rpc_turn(self) -> None:
+    job = self.active_job(timeout_seconds=0, provider={"command":"codex"}, role={"workspace":"read-only"},
+                          model="fixture", effort="low", cwd=self.tmp.name)
+    commentary = {"type":"agentMessage", "id":"comment", "phase":"commentary", "text":"I will review the patch."}
+    final = {"type":"agentMessage", "id":"answer", "phase":"final_answer", "text":"One reproducible defect."}
+    events = iter([{"method":"item/completed","params":{"threadId":"thread","turnId":"turn","item":commentary}},
+                   {"method":"turn/completed","params":{"turn":{"id":"turn","status":"completed","items":[commentary,final]}}}])
+    rpc = Mock()
+    rpc.call.return_value = {"account":{"type":"chatgpt"}, "thread":{"id":"thread"}, "turn":{"id":"turn"}}
+    rpc.receive.side_effect = lambda **_: next(events)
+    from contextlib import nullcontext
+    with patch("worker.CodexRPC", return_value=nullcontext(rpc)):
+      outcome = worker.codex_worker(job, "fixture")
+    self.assertEqual((outcome["status"],outcome["result"]),("completed","One reproducible defect."))
+    records = json.loads((st.root()/"message-trace-j.json").read_text())
+    self.assertEqual([m["id"] for m in records["messages"]],["comment","answer"])
 
   def test_codex_runs_past_original_limit_after_extension(self):
     job=self.active_job(timeout_seconds=10,provider={'command':'codex'},role={'workspace':'read-only'},

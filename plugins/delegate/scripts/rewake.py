@@ -1,4 +1,4 @@
-"""Wake the owning Claude session when a dispatched plugin job reaches a terminal state."""
+"""Wake the owning Claude session for deadline advisories and terminal results."""
 import json
 import sys
 import time
@@ -99,7 +99,7 @@ def runtime_notice(payload: dict[str, Any]) -> str:
 def archive_delivered_history(job_id: str) -> None:
   """Cover legacy workers that predate CLI conversation archival."""
   job = st.job(job_id)
-  if (job["provider"]["kind"] == "codex" or job["status"] in lifecycle.ACTIVE
+  if (job["provider"]["kind"] in {"codex", "antigravity"} or job["status"] in lifecycle.ACTIVE
       or (job.get("cli_session") or {}).get("status") == "archived"):
     return
   if not job.get("thread_id"):
@@ -224,14 +224,14 @@ def compact_echo(payload: dict[str, Any]) -> Any:
 
 
 def watch(payload: dict[str, Any]) -> bool:
-  """Wait for this response's owned job; return true only when Claude needs its result."""
+  """Wait for this response's owned job and emit its next parent notification."""
   if str(payload.get("tool_name", "")).endswith("__delegate_loop"):
     import persistent_tasks
     return persistent_tasks.watch(payload)
   name = str(payload.get("tool_name", ""))
   args = payload.get("tool_input", {})
   supported = name.endswith("__delegate_run") or (name.endswith("__delegate_job") and isinstance(args, dict)
-    and args.get("action") in {"runtime", "result", "watch"})
+    and args.get("action") in {"runtime", "extend", "result", "watch"})
   if payload.get("agent_id") or not supported:
     return False
   sid = payload.get("session_id")
@@ -239,7 +239,7 @@ def watch(payload: dict[str, Any]) -> bool:
   if not sid or not jid:
     return False
   job = st.job(jid)
-  if job.get("session_id") != sid:
+  if job.get("session_id") != sid or st.session(sid).get("host_kind", "claude") != "claude":
     return False
   # Concurrent duplicate hooks cannot notify the same live job simultaneously.
   with st.coordination_files("rewake-" + st.key(jid)) as streams:
@@ -263,6 +263,9 @@ def watch(payload: dict[str, Any]) -> bool:
             print(note, file=sys.stderr, flush=True)
             return True
           return False
+        if warning := delivery.claim_parent_deadline(job, sid, "claude"):
+          print(delivery.parent_deadline_notice(jid, sid, warning), file=sys.stderr, flush=True)
+          return True
         if time.monotonic() - heartbeat_at >= 10:
           completion.heartbeat(jid, token)
           heartbeat_at = time.monotonic()

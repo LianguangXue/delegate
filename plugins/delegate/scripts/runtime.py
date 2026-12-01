@@ -7,6 +7,9 @@ from lifecycle import ACTIVE, alive, identity
 import storage as st
 import diagnostics
 
+PARENT_WARNING_MIN_RUNTIME = 3600
+PARENT_WARNING_LEAD_SECONDS = 900
+
 
 def classify_processes(rows: list[dict[str, Any]], provider_kind: str, leader_pid: int) -> None:
   """Label only captured, recognizable backend helpers; unknown children stay actionable."""
@@ -227,6 +230,45 @@ def deadline(job: dict[str, Any], started: float) -> float:
   """Recompute the limit from the same start when the parent changes runtime settings."""
   seconds = job["timeout_seconds"]
   return started + seconds if seconds else float("inf")
+
+
+def parent_warning_deadline(job: dict[str, Any], now: float) -> float | None:
+  """Return an eligible execution deadline in the parent warning window."""
+  seconds = job.get("timeout_seconds") or 0
+  start = job.get("execution_started_at")
+  if (seconds < PARENT_WARNING_MIN_RUNTIME or not start or job["status"] != "running" or job.get("cancel_requested")
+      or job.get("execution_finished_at") or job.get("finished_at") or job.get("collected_at")
+      or job.get("phase") != "executing"):
+    return None
+  limit = start + seconds
+  if not 0 < limit - now <= PARENT_WARNING_LEAD_SECONDS:
+    return None
+  return limit
+
+
+def parent_warning(job: dict[str, Any], now: float) -> dict[str, Any] | None:
+  """Snapshot reported progress and checkpoint metadata for a verified live execution."""
+  limit = parent_warning_deadline(job, now)
+  if limit is None or not alive(job.get("inference_identity") or job.get("backend_identity")):
+    return None
+  sample = job.get("computation_progress") or {}
+  checkpoint = job.get("progress_checkpoint") or {}
+  if sample.get("status") == "reported" and all(k in sample for k in ("completed", "total", "observed_at")):
+    progress = {k: sample[k] for k in ("completed", "total", "observed_at")}
+  elif all(k in checkpoint for k in ("completed", "total", "recorded_at")):
+    progress = {"completed": checkpoint["completed"], "total": checkpoint["total"],
+                "observed_at": checkpoint["recorded_at"]}
+  else:
+    progress = {"last_backend_progress_at": job["last_progress_at"]} if job.get("last_progress_at") else None
+  checkpoints = {}
+  for field in ("progress_checkpoint", "wait_checkpoint"):
+    if entry := job.get(field):
+      detail = {"recorded_at": entry.get("recorded_at"), "note_available": bool(entry.get("note"))}
+      if artifact := entry.get("artifact"):
+        detail["artifact"] = {k: artifact[k] for k in ("file", "bytes", "saved_at") if k in artifact}
+      checkpoints[field] = detail
+  return {"deadline_at": limit, "remaining_seconds": limit - now, "observed_at": now,
+          "last_progress": progress, "checkpoints": checkpoints}
 
 
 def observe(job: dict[str, Any]) -> dict[str, Any]:

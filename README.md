@@ -2,7 +2,7 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.29.1. Activation is configurable; new installations default off.
+Version 0.30.0. Activation is configurable; new installations default off.
 
 Antigravity can run as a Delegate subagent through the official `agy -p` interface. See [AGY setup and trial routing](docs/ANTIGRAVITY.zh-CN.md).
 

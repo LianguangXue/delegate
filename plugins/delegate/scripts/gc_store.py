@@ -145,7 +145,7 @@ def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, 
       if delivery.is_file() and not delivery.is_symlink():
         file_targets.append(delivery)
         counts["deliveries"] += 1
-      for log_name in (f"stderr-{jid}.txt", f"output-{jid}.json",
+      for log_name in (f"stderr-{jid}.txt", f"output-{jid}.json", f"message-trace-{jid}.json",
                        f"wait-artifact-{jid}-0.bin", f"wait-artifact-{jid}-1.bin",
                        f"progress-artifact-{jid}-0.bin", f"progress-artifact-{jid}-1.bin"):
         log_path = root / log_name

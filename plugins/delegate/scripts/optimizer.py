@@ -360,9 +360,26 @@ def open_gate_rounds(jobs: list[dict[str, Any]]) -> list[dict[str, Any]]:
   return list(reversed(rounds))
 
 
-def work_state(task: dict[str, Any], work_item: str) -> dict[str, Any] | None:
+def review_key(task: dict[str, Any], prior: dict[str, Any], session_id: str, item: str) -> str:
+  """Bind a fresh review to an unresolved collected finding in its owning open ledger."""
+  if (task.get("status") != "open" or task.get("session_id") != session_id or prior.get("session_id") != session_id
+      or prior.get("task_id") != task.get("id") or prior.get("id") not in task["jobs"]):
+    raise ValueError("review_of must belong to the original open task in this session")
+  if prior.get("loop_id"):
+    raise ValueError("Use delegate_loop retry for a persistent review")
+  if (prior.get("status") != "completed" or prior.get("error") or not prior.get("collected_at")
+      or not at.counts_gate_round(prior)):
+    raise ValueError("review_of requires a collected completed review with outstanding findings")
+  original = st.key(prior.get("work_item", "main"))
+  if item and item != original:
+    raise ValueError("Follow-up reviews must retain the original work_item")
+  return original
+
+
+def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
   """Avoid duplicate work and bound repair loops for one logical work item."""
-  jobs = [st.job(j) for j in task["jobs"] if matches_work_item(st.job(j), work_item)]
+  if jobs is None:
+    jobs = [job for jid in task["jobs"] if matches_work_item(job := st.job(jid), work_item)]
   running = [j["id"] for j in jobs if j["status"] in ACTIVE]
   if running:
     return {"action": "wait", "job_ids": running, "reason": "This work item already has running work"}
@@ -491,6 +508,10 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   task_profile = policy.normalize(task_profile)
   if complexity == "auto":
     complexity = ""
+  workflow = advisory.effective_workflow(workflow, task_hint or (task_profile or {}).get("reason", "") or category or work_item,
+                                         task_profile, [*(required_files or []), *(output_files or [])],
+                                         blind_context=blind_context, review_gate=review_gate)
+  blind_context = blind_context or workflow == "dual-plan"
   effective_review_gate = review_gate or workflow == "gate-review"
   worker_requested = (effective_review_gate or blind_context or workflow == "dual-plan"
                       or requested_model != "auto" or requested_effort != "auto")
@@ -936,7 +957,14 @@ def validate_locked(task: dict[str, Any], job: dict[str, Any], plan_id: str = ""
   ac.save(current)
   if current["status"] != "open" or current["arm"] == "baseline":
     raise ValueError("This task is closing/closed or is a main-only baseline")
-  blocked = work_state(current, job["work_item"])
+  siblings = [row for jid in current["jobs"] if matches_work_item(row := st.job(jid), job["work_item"])]
+  if job.get("review_of"):
+    if st.session(job["session_id"]).get("active_task") != current["id"]:
+      raise ValueError("The original review task is no longer active")
+    review_key(current, st.job(job["review_of"]), job["session_id"], job["work_item"])
+  if job.get("review_gate") or (job.get("task_profile") or {}).get("kind") == "review":
+    job["review_round_number"] = 1 + len(open_gate_rounds(siblings))
+  blocked = work_state(current, job["work_item"], siblings)
   if blocked:
     raise ValueError(blocked["reason"])
   measured = ac.report(current)["total"]["processed_tokens"]

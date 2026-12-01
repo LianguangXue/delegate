@@ -26,6 +26,7 @@ import diagnostics
 import attempts as at
 import workspaces
 import delivery_check
+import result_delivery
 import capabilities
 import input_contract
 import persistent_tasks
@@ -325,7 +326,7 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     st.update_job(job_id, backend_starting=False)
     raise
   secret_values = diagnostics.secrets(dict(os.environ))
-  with connection as rpc, worker_wait.Waiter(value) as waiter:
+  with result_delivery.capture_messages(job_id) as messages, connection as rpc, worker_wait.Waiter(value) as waiter:
     if execution["preflight"]["status"] == "pending":
       st.update_job(job_id, phase="capability-preflight")
       execution["preflight"] = capabilities.preflight(rpc, value)
@@ -384,7 +385,6 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     native_wait = {"worker_wait_total_seconds": 0.0} if value.get("worker_wait_supported") else {}
     st.update_job(job_id, turn_id=turn_id, phase="executing", inference_state="running", **native_wait)
     monitor = worker_wait.ProgressMonitor(value)
-    final_messages: dict[str, str] = {}
     last_control = 0.0
     last_heartbeat = 0.0
     last_progress_write = 0.0
@@ -434,7 +434,7 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
           st.update_job(job_id, heartbeat=time.time())
           last_heartbeat = now
       if stop_at and now - stop_at > 15:
-        outcome = {"status": stop_reason, "result": "\n\n".join(final_messages.values())}
+        outcome = {"status": stop_reason, **result_delivery.codex_report(job_id, messages, stop_reason)}
         break
       if not stop_reason:
         waiter.drain(rpc)
@@ -467,8 +467,7 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
         if item.get("type") == "commandExecution":
           commands.pop(item.get("id"), None)
           st.update_job(job_id, active_commands=list(commands.values()))
-        if item.get("type") == "agentMessage":
-          final_messages[item.get("id", str(len(final_messages)))] = item.get("text", "")
+        result_delivery.add_agent_message(messages, item)
         st.update_job(job_id, last_event=item.get("type", "item"), heartbeat=time.time(), last_progress_at=time.time())
       elif method == "item/started" and data.get("item", {}).get("type") == "commandExecution":
         item = data["item"]
@@ -499,7 +498,8 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
             "status": "limited", "model": value["model"], "observed_at": time.time(),
             "reason": "Model temporarily at capacity; retry after cooldown or explicitly select another model",
             "source": "provider inference response"})
-        outcome = {"status": status, "result": "\n\n".join(final_messages.values()), "error": turn.get("error")}
+        messages = result_delivery.merge_turn_messages(messages, turn.get("items") or [])
+        outcome = {"status": status, **result_delivery.codex_report(job_id, messages, status), "error": turn.get("error")}
         if status == "failed" and not at.positive_usage(st.job(job_id)) and isinstance(turn.get("error"), dict):
           err_info = str(turn["error"].get("codexErrorInfo") or "")
           err_msg = str(turn["error"].get("message") or "").lower()

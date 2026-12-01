@@ -3,6 +3,13 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.30.0
+
+- Finite jobs with at least one hour of execution budget can notify the owning parent once in the last 15 minutes. The advisory includes the deadline, last observed progress and checkpoint metadata. Background waiters can re-arm for the completion event.
+- CLI and MCP use a shared workflow resolver before checking scoped automatic roles. Dispatch receipts identify cross-backend planning, within-role selection and fixed model/effort requests.
+- Successful Codex turns return explicitly tagged final answers. A private assistant-message trace is available on demand. Turns with unavailable final markers and interrupted turns retain their full text.
+- Follow-up reviews accept `review_of`, retain their original work item and carry a one-based review round. The existing review cap applies across revisions.
+
 ## delegate 0.29.1
 
 - Document official Antigravity headless delegation and an opt-in scoped advisor profile.
