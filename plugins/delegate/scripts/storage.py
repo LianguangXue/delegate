@@ -16,7 +16,7 @@ DEFAULT_CONFIG = {
   "max_timeout_seconds": 1800,
   "worktree_timeout_seconds": 600,
   "quota_reserve_percent": 5,
-  "routing": {"claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
+  "routing": {"objective": "parent-work", "claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
               "prefer_external_when_unknown": True},
   "providers": {
     "codex": {"kind": "codex", "enabled": True, "command": "codex"},
@@ -173,7 +173,9 @@ def try_coordination_lock(streams: list[TextIO]) -> None:
 
 def config() -> dict[str, Any]:
   """Return installed configuration or the conservative built-in defaults."""
-  return read("config.json", DEFAULT_CONFIG)
+  cfg = read("config.json", DEFAULT_CONFIG)
+  cfg.setdefault("routing", {}).setdefault("objective", DEFAULT_CONFIG["routing"]["objective"])
+  return cfg
 
 
 def session(session_id: str) -> dict[str, Any]:

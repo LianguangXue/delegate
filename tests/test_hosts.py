@@ -39,7 +39,16 @@ class HostTests(unittest.TestCase):
       'data':{'five_hour':{'used_percentage':99}}})
     with patch('service.catalog',return_value={'models':[{'model':'fixture-luna','supportedReasoningEfforts':[{'reasoningEffort':'low'}]}]}), \
          patch('service.quota',return_value={'status':'unknown'}) as quota:
+      parent_first=optimizer.plan(sid,refresh=True)
+      cfg=st.config()
+      cfg["routing"]["objective"]="total-work"
+      st.write("config.json",cfg)
       plan=optimizer.plan(sid,refresh=True)
+    self.assertEqual(parent_first["action"],"delegate")
+    self.assertFalse(parent_first["parent_reserved"])
+    self.assertTrue(parent_first["parent_in_cost_comparison"])
+    inline=parent_first["route_comparison"]["alternative"]
+    self.assertEqual((inline["action"],inline["funding"],inline["remaining_percent"]),("main","parent cost unknown",None))
     self.assertEqual(plan['action'],'main')
     self.assertEqual(plan['funding'],'parent cost unknown')
     self.assertFalse(any(c.args[0]=='claude' for c in quota.call_args_list))

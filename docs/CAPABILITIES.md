@@ -1,6 +1,6 @@
 # Supported surfaces and acceptance boundaries
 
-Delegate implementation: 0.30.0; optional am integration: 0.4.0+. Linux, Python 3.12+.
+Delegate implementation: 0.33.0; optional am integration: 0.4.0+. Linux, Python 3.12+.
 
 0.26.5 adds parent-selectable subagent `permissions` (`auto`, `read-only`, `workspace-write`,
 `workspace-shell`) on `delegate_run`, `delegate_plan`, and `delegate_loop` (`run_spec`),

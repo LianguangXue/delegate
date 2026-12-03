@@ -66,7 +66,8 @@ def _row_efforts(row: dict[str, Any], provider: dict[str, Any], catalog: dict[st
 def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str, Any],
               model: str, effort: str, complexity: str, provider_name: str,
               previous: dict[str, Any] | None = None, escalate: bool = False,
-              recommended_effort: str = "") -> tuple[str, str]:
+              recommended_effort: str = "", agent_name: str = "",
+              parent_task: dict[str, Any] | None = None) -> tuple[str, str]:
   """Resolve auto within one explicitly selected role, never switch providers or grant permissions."""
   import service
   base_effort = (recommended_effort if recommended_effort in EFFORTS
@@ -125,6 +126,18 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
       "inspect delegate_catalog(agent_name=...) or revise explicitly"
     )
   chosen = min(options, key=lambda option: option[:6])
+  if parent_task and parent_task["category"] != "general" and st.config()["routing"]["objective"] == "parent-work":
+    peers = [o for o in options if o[0] == chosen[0] and o[7] == chosen[7]]
+    if len(peers) > 1:
+      history = st.read("optimization-samples.json", {})
+      samples = [observations(parent_task, agent_name, o[6], o[7], history) for o in peers]
+      for count, mean in (("parent_samples", "mean_matched_parent_share"), ("parent_call_samples", "mean_parent_calls")):
+        if all(x[count] >= 3 and x["quality_known_attempts"] >= 3 for x in samples):
+          scores = [x[mean] / x["smoothed_success_rate"] for x in samples]
+          ceiling = min(scores) * (1 + policy.SELECTION_POLICY["cost_band_percent"] / 100)
+          kept = [(o, x) for o, x, score in zip(peers, samples, scores) if score <= ceiling]
+          peers, samples = zip(*kept)
+      chosen = min(peers, key=lambda option: option[:6])
   return chosen[6], chosen[7]
 
 
@@ -228,7 +241,7 @@ def pressure(sample: dict[str, Any], provider: str) -> dict[str, Any]:
 def observations(task: dict[str, Any], agent: str, model: str, effort: str,
                  history: dict[str, Any]) -> dict[str, Any]:
   """Include failed attempts in empirical expected cost; no quality claim from unreviewed jobs."""
-  costs, worker_costs, overheads = [], [], []
+  costs, worker_costs, overheads, matched_parent, parent_calls = [], [], [], [], []
   accepted = attempts = unknown = ambiguous = 0
   legacy_reviewer = at.reviewer_role({"agent": agent, "role": st.DEFAULT_CONFIG["agents"].get(agent)})
   for previous in history.values():
@@ -240,6 +253,9 @@ def observations(task: dict[str, Any], agent: str, model: str, effort: str,
       if (job["agent"], job["model"], job["effort"]) != (agent, model, effort):
         continue
       attempts += 1
+      same_host = previous.get("parent_host", "claude") == task.get("parent_host", "claude")
+      if same_host and type(job.get("parent_calls")) is int and job["parent_calls"] > 0:
+        parent_calls.append(job["parent_calls"])
       ambiguous_row = job.get("review_ambiguous", legacy_reviewer and not job["accepted"])
       ambiguous += ambiguous_row
       unknown += ambiguous_row or not job.get("quality_known", True)
@@ -248,6 +264,9 @@ def observations(task: dict[str, Any], agent: str, model: str, effort: str,
         if previous["parent_share"] is not None:
           costs.append(job["tokens"])
           overheads.append(previous["parent_share"])
+          # Legacy numeric parent samples came from Claude transcripts. Native parent usage is unknown.
+          if same_host:
+            matched_parent.append(previous["parent_share"])
       accepted += job["accepted"]
   quality_known_attempts = attempts - unknown
   rate_denom = quality_known_attempts if quality_known_attempts >= 3 else attempts - ambiguous
@@ -256,8 +275,35 @@ def observations(task: dict[str, Any], agent: str, model: str, effort: str,
           "cost_samples": len(costs), "smoothed_success_rate": (accepted + 1) / (rate_denom + 2),
           "mean_attempt_tokens": statistics.mean(costs) if costs else None,
           "mean_parent_share": statistics.mean(overheads) if overheads else None,
+          "parent_call_samples": len(parent_calls),
+          "mean_parent_calls": statistics.mean(parent_calls) if parent_calls else None,
+          "parent_samples": len(matched_parent),
+          "mean_matched_parent_share": statistics.mean(matched_parent) if matched_parent else None,
           "worker_cost_samples": len(worker_costs),
           "mean_worker_tokens": statistics.mean(worker_costs) if worker_costs else None}
+
+
+def estimate_parent_work(candidates: list[dict[str, Any]], category: str, handoff: int) -> None:
+  """Use common priors across eligible workers; missing history must not imply perfect acceptance."""
+  calibrated = [c["observations"] for c in candidates if category != "general"
+                and c["observations"].get("quality_known_attempts", c["observations"]["attempts"]) >= 3]
+  measured = [o["mean_matched_parent_share"] for o in calibrated if o.get("parent_samples", 0) >= 3]
+  prior_cost = statistics.median(measured) if measured else handoff
+  known = sum(o.get("quality_known_attempts", o["attempts"]) for o in calibrated)
+  prior_rate = (1 + sum(o["accepted"] for o in calibrated)) / (2 + known) if known else 1.0
+  for candidate in candidates:
+    obs = candidate["observations"]
+    comparable = category != "general" and obs.get("quality_known_attempts", obs["attempts"]) >= 3
+    cost = prior_cost
+    source = "same-host peer handoff estimate" if measured else "estimated handoff and verification"
+    if comparable and obs.get("parent_samples", 0) >= 3:
+      cost, source = obs["mean_matched_parent_share"], "same-host parent tokens allocated per worker attempt"
+    rate = obs["smoothed_success_rate"] if comparable else prior_rate
+    if known:
+      source += ", route acceptance" if comparable else ", pooled acceptance prior"
+    candidate.update(expected_parent_tokens=round(cost / rate), parent_estimate_source=source,
+                     expected_parent_calls=round(obs["mean_parent_calls"] / rate, 2)
+                       if comparable and obs.get("parent_call_samples", 0) >= 3 else None)
 
 
 def default_work_item(
@@ -376,11 +422,18 @@ def review_key(task: dict[str, Any], prior: dict[str, Any], session_id: str, ite
   return original
 
 
-def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] | None = None) -> dict[str, Any] | None:
+def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] | None = None, *,
+               independent_request: str | None = None, resume_job: str | None = None) -> dict[str, Any] | None:
   """Avoid duplicate work and bound repair loops for one logical work item."""
   if jobs is None:
     jobs = [job for jid in task["jobs"] if matches_work_item(job := st.job(jid), work_item)]
-  running = [j["id"] for j in jobs if j["status"] in ACTIVE]
+  # Independent, explicitly keyed read-only opinions share the ledger and its attempt limits.
+  comparable = jobs
+  if independent_request and not open_gate_rounds(jobs):
+    comparable = [j for j in jobs if not (
+      j.get("independent_review") and j.get("request_id") != independent_request
+      and j["status"] in {"queued", "running", "completed"})]
+  running = [j["id"] for j in comparable if j["status"] in ACTIVE]
   if running:
     return {"action": "wait", "job_ids": running, "reason": "This work item already has running work"}
   latest_subject = _latest_subject_review(jobs)
@@ -388,7 +441,12 @@ def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] 
   if subject_verdict == "blocked":
     return {"action": "replan", "job_id": latest_subject["id"], "work_item": work_item,
       "subject_verdict": subject_verdict, "reason": "Subject review is blocked; resolve the blocker and verify it before continuing"}
-  accepted = [j for j in jobs if j.get("status") == "completed" and not j.get("error") and j.get("review") == "accepted" and (
+  latest = comparable[-1] if comparable else {}
+  if (latest.get("status") == "completed" and not latest.get("error")
+      and latest.get("review", "pending") == "pending" and not resume_job and not latest.get("loop_id")):
+    return {"action": "collect", "job_id": latest["id"], "work_item": work_item,
+            "reason": "Existing result awaits verification; collect it and verify the original job"}
+  accepted = [j for j in comparable if j.get("status") == "completed" and not j.get("error") and j.get("review") == "accepted" and (
     not latest_subject or (j is latest_subject and subject_verdict == "passed"))]
   if accepted and not accepted[-1].get("evidence_checkpoint"):
     return {"action": "replan", "job_id": accepted[-1]["id"], "work_item": work_item,
@@ -418,7 +476,7 @@ def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] 
         "escalate open trade-offs to the user instead of starting round 3+"
       ),
     }
-  counted = [j for j in jobs if at.model_attempted(j)]
+  counted = [j for j in jobs if j["status"] in ACTIVE or at.model_attempted(j)]
   if len(counted) >= task["max_attempts"]:
     return {"action": "replan", "reason": "Work-item attempt limit reached; revisit the approach before spending more"}
   if len(jobs) >= 2:
@@ -455,7 +513,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
          writable_roots: list[str] | None = None, network_access: bool | None = None,
          workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
          estimated_lines: int | None = None, requested_model: str = "auto",
-         requested_effort: str = "auto", task_hint: str = "") -> dict[str, Any]:
+         requested_effort: str = "auto", task_hint: str = "", request_id: str | None = None,
+         resume_job: str | None = None, metered_extension: bool = False) -> dict[str, Any]:
   """Recommend main or a concrete role/model/effort; no inference or dispatch occurs here.
 
   Args:
@@ -513,7 +572,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
                                          blind_context=blind_context, review_gate=review_gate)
   blind_context = blind_context or workflow == "dual-plan"
   effective_review_gate = review_gate or workflow == "gate-review"
-  worker_requested = (effective_review_gate or blind_context or workflow == "dual-plan"
+  worker_requested = (metered_extension or effective_review_gate or blind_context or workflow == "dual-plan"
                       or requested_model != "auto" or requested_effort != "auto")
   sensitive_scope = advisory.is_sensitive_scope(
     [*(required_files or []), *(output_files or [])],
@@ -603,9 +662,10 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
     task = ac.load(task["id"])
     ac.collect(task)
     ac.save(task)
-    reuse = work_state(task, work_item)
     measurement = ac.report(task)
-    work_jobs = [st.job(j) for j in task["jobs"] if matches_work_item(st.job(j), work_item)]
+    work_jobs = [row for jid in task["jobs"] if matches_work_item(row := st.job(jid), work_item)]
+    reuse = work_state(task, work_item, work_jobs, resume_job=resume_job,
+                       independent_request=request_id if blind_context and operation == "read" else None)
     previous_jobs = [j for j in work_jobs if at.model_attempted(j)]
   prior = work_jobs[-1] if work_jobs else {}
   if task_profile is None:
@@ -663,10 +723,19 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   main_source = "caller estimate" if estimated_main_tokens else "bootstrap"
   if not estimated_main_tokens and len(main_samples) >= 3:
     main_tokens, main_source = round(statistics.median(main_samples)), "empirical main-only tasks"
-  if (estimated_lines is not None and estimated_lines <= advisory.INLINE_LINE_THRESHOLD
+  cfg = st.config()
+  objective = cfg["routing"]["objective"]
+  task["parent_host"] = state.get("host_kind", "claude")
+  handoff = 4000 + context_chars // 4
+  if (advisory.small_inline(estimated_lines, task_profile, objective)
+      and not (objective == "parent-work" and estimated_main_tokens > handoff)
       and not worker_requested and not needs_environment):
     return {"action": "main", "reason": adv_rec["reason"], "assessment": assessment,
             "advisory": adv_rec, "estimate_source": "inline line-count break-even gate"}
+  if (objective == "parent-work" and adv_rec["action"] == "keep_inline" and not worker_requested
+      and not needs_environment and not advisory.small_inline(estimated_lines, task_profile, objective)):
+    return {"action": "main", "reason": adv_rec["reason"], "assessment": assessment, "advisory": adv_rec,
+            "objective": objective, "estimate_source": "advisory inline break-even gate"}
   # Trivial work remains in main even if another subscription has unused capacity.
   if task["complexity"] == "trivial":
     if worker_requested:
@@ -683,7 +752,6 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
     return {"action": "main", "reason": "Avoid worker startup and handoff overhead for trivial work",
             "assessment": assessment, "advisory": adv_rec,
             "estimate_source": "bootstrap heuristic, not a measured saving"}
-  cfg = st.config()
   target_workspace = "worktree" if operation == "write" else "read-only"
   matched_providers = {
     role["provider"] for name, role in cfg["agents"].items()
@@ -694,6 +762,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   execution_specs, capability_errors = {}, {}
   for name, role in cfg["agents"].items():
     provider = cfg["providers"][role["provider"]]
+    if metered_extension and provider["kind"] != "codex":
+      continue
     if not service.automatic_allowed(role, workflow, target_workspace) or not provider["enabled"]:
       continue
     if state["agents"] is not None and name not in state["agents"]:
@@ -856,7 +926,6 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         quality_samples = observed.get("quality_known_attempts", observed.get("attempts", 0))
         comparable = task["category"] != "general" and quality_samples >= 3
         startup = 18000 if provider["kind"] == "codex" else (14000 if desired_tier >= 1 else 5000)
-        handoff = 4000 + context_chars // 4
         excess_tier = max(0, model_tier - desired_tier)
         effort_step = max(0, EFFORTS.index(effort) - EFFORTS.index(desired_effort))
         tier_basis = max(main_tokens, 40000)
@@ -886,11 +955,13 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
             else "API balance; actual cost may be unknown"})
     except Exception as exc:
       errors[provider_name] = str(exc)
+  estimate_parent_work(candidates, task["category"], handoff)
   parent_models = [r["model"] for r in task["requests"].values() if r["source"] == "parent"]
   parent_model = parent_models[-1] if parent_models else state.get("parent_model") or None
   parent_tier = tier(parent_model) if parent_model else None
   main = {"action": "main", "model": parent_model, "capability_tier": parent_tier,
           "expected_processed_tokens": main_tokens, "estimate_source": main_source,
+          "expected_parent_tokens": main_tokens, "parent_estimate_source": main_source,
           "quota": main_pressure, "funding": "subscription" if parent_provider in {"codex", "claude"} else "parent cost unknown"}
   remaining = main_pressure["remaining_percent"]
   reserve_main = ((state["strategy"] == "preserve-parent" or (state["strategy"] == "preserve-claude" and parent_provider == "claude")) or routing["mode"] == "handoff"
@@ -907,11 +978,14 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   # fast models; standard/complex work requires the matching capability floor.
   if task["complexity"] == "simple" and main_tokens <= 3000 and main in candidates and not previous_jobs:
     candidates = [main]
-  elif main in candidates and parent_tier is not None and parent_tier > desired_tier and any(
+  elif objective == "total-work" and main in candidates and parent_tier is not None and parent_tier > desired_tier and any(
       c["action"] == "delegate" and c["capability_tier"] == desired_tier for c in candidates):
     candidates.remove(main)  # Preserve the stronger parent for reasoning rather than substantial lower-tier execution.
     reserve_main = True
-  selected, selection_policy = policy.select(candidates, desired_tier)
+  read_pilot = (not metered_extension and operation == "read" and task["complexity"] != "complex" and not escalate and not shell and not any(capabilities.normalize(requirements).values())
+                and not norm_roots and not net_req and execution_profile in {"auto", "sandboxed"}
+                and policy.lightweight_read(task_profile, workflow, sensitive_scope))
+  selected, selection_policy = policy.select(candidates, desired_tier, read_pilot=read_pilot, objective=objective)
   alternative = selection_policy["alternative"]
   reason = f"{selected.get('agent', 'main')} ({selected.get('model') or 'parent model'}): {selection_policy['deciding_factor']}"
   if alternative:
@@ -928,6 +1002,11 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
                 "estimate_source": selected["estimate_source"], "alternative": alternative,
                 "remaining_percent": selected["quota"].get("remaining_percent"),
                 "eligible_candidates": selection_policy["eligible_candidates"]}
+  comparison.update(objective=objective, expected_parent_tokens=selected["expected_parent_tokens"],
+                    expected_parent_calls=selected.get("expected_parent_calls"),
+                    parent_estimate_source=selected["parent_estimate_source"], funding=selected.get("funding"))
+  if read_pilot:
+    comparison["pilot"] = "bounded-read"
   result = {**selected, "id": "p" + uuid.uuid4().hex[:16], "session_id": session_id, "task_id": task["id"],
             "cwd": cwd, "required_files": required_files, "output_files": output_files,
             "assessment": assessment, "advisory": adv_rec, "workflow": workflow,
@@ -950,7 +1029,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   return result
 
 
-def validate_locked(task: dict[str, Any], job: dict[str, Any], plan_id: str = "") -> None:
+def validate_locked(task: dict[str, Any], job: dict[str, Any], plan_id: str = "") -> dict[str, Any] | None:
   """Apply task dispatch guards atomically with service.run's global registration lock."""
   current = ac.load(task["id"])
   ac.collect(current)
@@ -964,7 +1043,10 @@ def validate_locked(task: dict[str, Any], job: dict[str, Any], plan_id: str = ""
     review_key(current, st.job(job["review_of"]), job["session_id"], job["work_item"])
   if job.get("review_gate") or (job.get("task_profile") or {}).get("kind") == "review":
     job["review_round_number"] = 1 + len(open_gate_rounds(siblings))
-  blocked = work_state(current, job["work_item"], siblings)
+  blocked = work_state(current, job["work_item"], siblings, resume_job=job.get("resume_job"),
+                       independent_request=job.get("request_id") if job.get("independent_review") else None)
+  if blocked and blocked["action"] in {"wait", "collect", "reuse"}:
+    return blocked
   if blocked:
     raise ValueError(blocked["reason"])
   measured = ac.report(current)["total"]["processed_tokens"]

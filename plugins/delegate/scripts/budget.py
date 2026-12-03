@@ -15,7 +15,7 @@ import time
 import storage as st
 from lifecycle import identity, stop_owned
 
-DEFAULTS = {"claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
+DEFAULTS = {"objective": st.DEFAULT_CONFIG["routing"]["objective"], "claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
             "prefer_external_when_unknown": True}
 
 
@@ -213,6 +213,8 @@ def recommendation(session_id: str) -> dict[str, Any]:
       continue
     external.append(name)
   reason = "Normal capacity; delegate when task size and specialization justify startup overhead."
+  if policy["objective"] == "parent-work":
+    reason = "Prefer the eligible route that reduces parent execution, coordination and verification work."
   mode = "balanced"
   if state["mode"] != "auto":
     mode, reason = "disabled", "Session delegation is off/manual; no automatic dispatch."
@@ -228,7 +230,7 @@ def recommendation(session_id: str) -> dict[str, Any]:
     mode, reason = "external-preferred", "Claude quota is unknown/stale. Conservatively preserve main-session capacity, without claiming it is exhausted."
   elif state["strategy"] == "balanced" and cr is not None and xr is not None and xr - cr >= 20:
     mode, reason = "external-preferred", "Claude has less relative headroom than Codex; prefer suitable external roles."
-  return {"mode": mode, "reason": reason, "claude_remaining_percent": cr, "codex_remaining_percent": xr,
+  return {"mode": mode, "objective": policy["objective"], "reason": reason, "claude_remaining_percent": cr, "codex_remaining_percent": xr,
           "claude_quota": claude, "codex_quota_status": codex.get("status"), "external_agents": external,
           "limits": policy, "scope": "current-session", "enforcement": "routing advice; explicit user selections prevail"}
 

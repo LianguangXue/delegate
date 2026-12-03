@@ -7,7 +7,7 @@ from lifecycle import ACTIVE, alive, identity
 import storage as st
 import diagnostics
 
-PARENT_WARNING_MIN_RUNTIME = 3600
+PARENT_WARNING_MIN_RUNTIME = 900
 PARENT_WARNING_LEAD_SECONDS = 900
 
 
@@ -158,13 +158,19 @@ def inspect(job: dict[str, Any]) -> dict[str, Any]:
           "timeout_warning": job.get("timeout_warning"), "shutdown_observation": job.get("shutdown_observation")}
 
 
+def parent_lead(seconds: int) -> int:
+  """Warn once at 20% remaining on 15–59 minute jobs; preserve the long-job lead."""
+  return seconds // 5 if seconds < 3600 else PARENT_WARNING_LEAD_SECONDS
+
+
 def warning_due(job: dict[str, Any], started: float, now: float) -> bool:
   """Warn once per finite deadline, leaving time for a checkpoint before shutdown."""
   seconds = job["timeout_seconds"]
   if not seconds or job.get("cancel_requested"):
     return False
   limit = deadline(job, started)
-  return (0 < limit - now <= min(60, max(2, seconds // 5)) and
+  lead = parent_lead(seconds) if PARENT_WARNING_MIN_RUNTIME <= seconds < 3600 else min(60, max(2, seconds // 5))
+  return (0 < limit - now <= lead and
           (job.get("timeout_warning") or {}).get("timeout_seconds") != seconds)
 
 
@@ -198,6 +204,99 @@ def settings(job_id: str) -> dict[str, Any]:
   return value
 
 
+def validate_auto_extend(grant: dict[str, Any] | None, seconds: int, maximum: int) -> None:
+  """Validate the explicit one-time grant before admission."""
+  if grant is None:
+    return
+  if (not isinstance(grant, dict) or set(grant) != {"seconds", "max_observed_tokens"}
+      or any(type(n) is not int or n <= 0 for n in grant.values())
+      or type(seconds) is not int or seconds < PARENT_WARNING_MIN_RUNTIME or seconds + grant["seconds"] > maximum):
+    raise ValueError(f"auto_extend needs positive integer seconds and max_observed_tokens, a timeout of at least "
+                     f"{PARENT_WARNING_MIN_RUNTIME}s and an extended total within {maximum}s")
+
+
+def observed_tokens(job: dict[str, Any]) -> int | None:
+  """Measure per-job input plus output, including cache hits once, without assuming absent usage is zero."""
+  usage = job.get("usage_delta") or {}
+  counts = [usage.get(k) for k in ("inputTokens", "outputTokens")]
+  return sum(counts) if all(type(n) is int and n >= 0 for n in counts) else None
+
+
+def extension_budget_reached(job: dict[str, Any]) -> bool:
+  extension = job.get("auto_extension")
+  if not extension:
+    return False
+  measured = observed_tokens(job)
+  return (measured is None or measured >= extension["max_observed_tokens"]
+          or not 0 <= time.time() - job.get("usage_observed_at", 0) <= extension["usage_freshness_seconds"])
+
+
+def extension_ceiling(job: dict[str, Any], requested: int) -> int:
+  """Under the admission lock, bound a grant by visible shared-ledger headroom."""
+  import accounting
+  task = st.read("task-" + st.key(job["task_id"]) + ".json") if job.get("task_id") else None
+  if not task or task.get("status") != "open" or job["id"] not in task.get("jobs", []):
+    return 0
+  budgets = [task.get("token_budget", 0)]
+  if job.get("loop_id"):
+    loop = st.read("loop-" + st.key(job["loop_id"]) + ".json") or {}
+    if loop.get("current_job") != job["id"] or loop.get("requested") in {"pause", "cancel"}:
+      return 0
+    budgets.append(loop.get("token_budget", 0))
+  limits = [n for n in budgets if n]
+  if not limits:
+    return requested
+  if not task.get("detached_controller"):
+    accounting.collect(task)
+  # A shared budget cannot fund extra work from missing observations or concurrent live spend.
+  if not task.get("detached_controller") and (not task.get("parent_observed") or not task.get("parent_complete")
+      or task.get("unmetered_messages")):
+    return 0
+  if any(not row.get("complete") or not row.get("observed") for row in task.get("native", {}).values()):
+    return 0
+  used = accounting.totals([r["usage"] for r in task.get("requests", {}).values()])["processed_tokens"]
+  for jid in task["jobs"]:
+    if jid == job["id"]:
+      continue
+    other = st.job(jid)
+    usage = accounting.job_usage(other)
+    if other["status"] in ACTIVE or usage is None:
+      return 0
+    used += accounting.totals([usage])["processed_tokens"]
+  return min(requested, min(limits) - used)
+
+
+def grant_extension(job: dict[str, Any], started: float, now: float) -> bool:
+  """While holding the store lock, grant once on fresh measured usage and concrete progress."""
+  grant = job.get("auto_extend")
+  if (not grant or job.get("auto_extension") or job.get("runtime_revision", 0) or job.get("phase") != "executing"
+      or job.get("status") != "running" or not job.get("execution_started_at") or job.get("provider", {}).get("kind") != "codex"):
+    return False
+  base = job["timeout_seconds"]
+  total = base + grant["seconds"]
+  if now >= started + total or total > st.config()["max_timeout_seconds"]:
+    return False
+  wall = time.time()
+  checkpoint = job.get("progress_checkpoint") or {}
+  mark = job.get("last_completed_command_at", 0)
+  if (checkpoint.get("progress_file") and checkpoint["progress_file"] == job.get("progress_file")
+      and 0 < checkpoint.get("completed", 0) <= checkpoint.get("total", 0)):
+    mark = max(mark, checkpoint.get("recorded_at", 0))
+  measured = observed_tokens(job)
+  if (measured is None or measured >= grant["max_observed_tokens"] or
+      not all(0 <= wall - stamp <= parent_lead(base) and stamp >= job["execution_started_at"]
+              for stamp in (mark, job.get("usage_observed_at", 0)))):
+    return False
+  ceiling = extension_ceiling(job, grant["max_observed_tokens"])
+  if ceiling <= measured:
+    return False
+  job.update(timeout_seconds=total, runtime_revision=1, execution_deadline=job["execution_started_at"] + total,
+             runtime_changed_at=wall, runtime_change={"operation": "auto_extend", "previous_timeout_seconds": base,
+               "timeout_seconds": total}, auto_extension={**grant, "max_observed_tokens": ceiling, "observed_tokens_at_grant": measured, "usage_freshness_seconds": parent_lead(base), "at": wall})
+  st.write("job-" + st.key(job["id"]) + ".json", job)
+  return True
+
+
 def claim_stop(job_id: str, started: float) -> str | None:
   """Serialize deadline cancellation against a parent's concurrent extension."""
   with st.locked():
@@ -208,7 +307,15 @@ def claim_stop(job_id: str, started: float) -> str | None:
       return value.get("runtime_stop_reason")
     if value.get("status") not in {"queued", "running"}:
       return None
-    reason = "cancelled" if value.get("cancel_requested") else "timed_out" if time.monotonic() >= deadline(value, started) else None
+    now = time.monotonic()
+    reason = None
+    if value.get("cancel_requested"):
+      reason = "cancelled"
+    elif extension_budget_reached(value):
+      reason = "cancelled"
+      value["runtime_stop_detail"] = "Automatic extension reached its observed token ceiling or lost usage visibility"
+    elif now >= deadline(value, started) and not grant_extension(value, started, now):
+      reason = "timed_out"
     if reason:
       value.update(status="cancelling", runtime_stop_reason=reason, runtime_stop_claimed_at=time.time())
       st.write("job-" + st.key(job_id) + ".json", value)
@@ -219,8 +326,10 @@ def live_deadline(job_id: str, started: float) -> float:
   """Read dynamic budgets and claim expiration before a budgeted RPC closes its backend."""
   value = settings(job_id)
   limit = deadline(value, started)
-  if time.monotonic() >= limit:
-    claim_stop(job_id, started)
+  if time.monotonic() >= limit or extension_budget_reached(value):
+    reason = claim_stop(job_id, started)
+    if reason == "cancelled" and extension_budget_reached(value):
+      raise InterruptedError("Auto-extension token ceiling reached or usage sample became unavailable")
     # An extension may have won the lock after the earlier settings read.
     limit = deadline(settings(job_id), started)
   return limit
@@ -241,7 +350,7 @@ def parent_warning_deadline(job: dict[str, Any], now: float) -> float | None:
       or job.get("phase") != "executing"):
     return None
   limit = start + seconds
-  if not 0 < limit - now <= PARENT_WARNING_LEAD_SECONDS:
+  if not 0 < limit - now <= parent_lead(seconds):
     return None
   return limit
 

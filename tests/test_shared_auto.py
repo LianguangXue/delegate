@@ -28,7 +28,7 @@ class SharedAutoTests(unittest.TestCase):
       return {"status": "known", "data": window}
     with patch("service.quota", side_effect=quotas), patch("service.credentials.environment", return_value={}), \
          patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())), patch.dict(os.environ), \
-         contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err:
+         contextlib.redirect_stdout(io.StringIO()) as stdout, contextlib.redirect_stderr(io.StringIO()) as err:
       code = cli.main(["ask", "auto", "Review brief", "--host", "claude", "--session-id", "s", "--cwd", self.tmp.name,
                        "--files", "brief.md", "--task-profile", json.dumps(profile), "--workflow", "gate-review",
                        "--permissions", "read-only", "--background"], delegate.dispatch, delegate.tool_list)
@@ -45,7 +45,9 @@ class SharedAutoTests(unittest.TestCase):
       self.assertEqual(explanation["alternative"]["provider"], "codex")
       self.assertEqual(explanation["remaining_percent"], 80)
       self.assertIn("quota headroom", explanation["reason"])
-    self.assertIn("route:", err.getvalue())
+    wire = json.loads(stdout.getvalue())
+    self.assertEqual(wire["selection"]["reason"], first["selection"]["reason"])
+    self.assertEqual(wire["selection"]["alternative"]["provider"], "codex")
 
   def test_explicit_model_and_effort_constrain_auto_and_cannot_unlock_manual_account(self) -> None:
     with patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())) as spawn:

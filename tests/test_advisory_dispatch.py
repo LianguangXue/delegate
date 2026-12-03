@@ -226,6 +226,8 @@ class AdvisoryDispatchTests(unittest.TestCase):
 
   def test_four_host_complementary_routing_and_self_avoidance(self) -> None:
     """Verify complementary routing and host self-avoidance across Claude, Codex, AGY, and DSH."""
+    self.cfg["routing"]["objective"] = "total-work"
+    st.write("config.json", self.cfg)
     # 1. dual-plan: blind second opinion -> agy-advisor, except antigravity -> claude-reviewer.
     for host in ("claude", "codex", "dsh"):
       rec = advisory.recommend(

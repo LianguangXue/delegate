@@ -360,6 +360,8 @@ class QuotaEfficiencyTests(unittest.TestCase):
 
   def test_hook_dedup_schema_reduction_compact_jobs_and_handoff_fields(self) -> None:
     """Deduplicate repeat prompt hooks, slim tools/list and job payloads, and propagate handoff metadata."""
+    # Exercise the hook with a fresh refresh request so its background probe cannot outlive this fixture.
+    st.write("claude-usage-refresh-request.json", {"at": time.time()})
     h1 = delegate.hook({"session_id": "s1", "hook_event_name": "UserPromptSubmit"})
     ctx1 = h1["hookSpecificOutput"]["additionalContext"]
     self.assertIn("Before routing, inspect referenced briefs", ctx1)

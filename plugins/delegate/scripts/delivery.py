@@ -44,9 +44,34 @@ def parent_deadline_notice(job_id: str, session_id: str, warning: dict[str, Any]
   checkpoints = json.dumps(warning["checkpoints"], ensure_ascii=True) if warning["checkpoints"] else "none reported"
   return (f"Delegate job {job_id} (session_id={session_id}) is still running. Its deadline is {deadline}. "
           f"Last reported progress: {progress}. Checkpoints: {checkpoints}. "
+          "Deliver completed acceptance items or save a checkpoint for unfinished work. "
           "Call delegate_job status for current progress and checkpoint details. If authorized, use delegate_job "
           "extend with extend_seconds. Re-arm delegate_job watch and, if using a host background waiter, "
           "run its returned wait command again for completion.")
+
+
+def record_reply(job_id: str, payload_bytes: int, complete: bool, calls: int = 1) -> None:
+  """Count emitted parent payloads without logging report text or changing collection/verification."""
+  try:
+    jid = st.key(job_id)
+    with st.locked():
+      if not (st.root() / ("job-" + jid + ".json")).is_file():
+        return
+      name = "delivery-" + jid + ".json"
+      record = st.read(name, {"event_id": "completion-" + jid, "job_id": jid, "attempts": 0})
+      counters = record.setdefault("parent_communication", {"calls": 0, "utf8_bytes": 0})
+      counters["calls"] += calls
+      counters["utf8_bytes"] += payload_bytes
+      if complete and "through_delivery" not in counters:
+        counters["through_delivery"] = {k: counters[k] for k in ("calls", "utf8_bytes")}
+      st.write(name, record)
+  except (OSError, ValueError, TypeError, KeyError, AttributeError):
+    pass  # Optional observations must not turn a registered job into a failed transport call.
+
+
+def record_tool_reply(name: str, value: Any, text: str) -> None:
+  if name in {"delegate_job", "delegate_run"} and isinstance(value, dict) and (jid := value.get("job_id") or value.get("id")):
+    record_reply(jid, len(text.encode()), bool(value.get("result_delivery_complete")))
 
 
 def notice(job_id: str, force: bool = False) -> str:

@@ -106,11 +106,35 @@ def rank_key(candidate: dict[str, Any], desired_tier: int) -> tuple:
   )
 
 
-def select(candidates: list[dict[str, Any]], desired_tier: int) -> tuple[dict[str, Any], dict[str, Any]]:
+def lightweight_read(profile: dict[str, Any] | None, workflow: str, sensitive: bool) -> bool:
+  """Qualify bounded text inspection for the cross-provider pilot."""
+  if sensitive or workflow not in {"auto", "copy-ux", "bulk-cheap", "gate-review"}:
+    return False
+  if profile is None:
+    return workflow == "copy-ux"
+  return (profile["kind"] in {"documentation", "lookup", "review"} and profile["scope"] == "bounded"
+          and profile["risk"] == "low" and profile["uncertainty"] != "high"
+          and profile["validation"] == "inspection" and not profile.get("requires_shell")
+          and profile.get("reasoning") != "high")
+
+
+def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: bool = False,
+           objective: str = "parent-work") -> tuple[dict[str, Any], dict[str, Any]]:
   """Choose among eligible routes without letting family preference hide cost or quota alternatives."""
-  best = min(c["expected_processed_tokens"] for c in candidates)
-  ceiling = best * (1 + SELECTION_POLICY["cost_band_percent"] / 100)
-  close = [c for c in candidates if c["expected_processed_tokens"] <= ceiling]
+  band = 1 + SELECTION_POLICY["cost_band_percent"] / 100
+  pool = candidates
+  parent_ceiling = None
+  if objective == "parent-work" and all(c.get("expected_parent_tokens") is not None for c in candidates):
+    parent_ceiling = min(c["expected_parent_tokens"] for c in candidates) * band
+    pool = [c for c in candidates if c["expected_parent_tokens"] <= parent_ceiling]
+  within_parent_tokens = len(pool)
+  calls_ceiling = None
+  if parent_ceiling is not None and all(c.get("expected_parent_calls") is not None for c in pool):
+    calls_ceiling = min(c["expected_parent_calls"] for c in pool) * band
+    pool = [c for c in pool if c["expected_parent_calls"] <= calls_ceiling]
+  best = min(c["expected_processed_tokens"] for c in pool)
+  ceiling = best * band
+  close = [c for c in pool if c["expected_processed_tokens"] <= ceiling]
   healthy = any(c["quota"].get("remaining_percent") is not None
     and c["quota"]["remaining_percent"] >= SELECTION_POLICY["healthy_headroom_percent"] for c in close)
   deferred = []
@@ -118,31 +142,50 @@ def select(candidates: list[dict[str, Any]], desired_tier: int) -> tuple[dict[st
     deferred = [c for c in close if c["quota"].get("remaining_percent") is not None
       and c["quota"]["remaining_percent"] <= SELECTION_POLICY["low_headroom_percent"]]
     close = [c for c in close if c not in deferred]
-  chosen = min(close, key=lambda c: rank_key(c, desired_tier))
+  # Keep inline decisions and quality floors intact. Prefer measured subscription headroom
+  # over a metered API only among cost-comparable workers at the same capability tier.
+  def ranks(c: dict[str, Any]) -> tuple:
+    key = rank_key(c, desired_tier)
+    surplus = (c.get("funding") == "subscription" and
+               (c["quota"].get("remaining_percent") or 0) >= SELECTION_POLICY["healthy_headroom_percent"])
+    return (key[0], int(read_pilot and not has_inline and not surplus), *key[1:])
+  has_inline = any(c["action"] == "main" for c in close)
+  chosen = min(close, key=ranks)
   # Keep the nearest alternative from another backend when one is eligible.
   # The same ceiling and quota decision must apply to the explanation as to the winner.
   alternatives = [c for c in candidates if c is not chosen]
   others = [c for c in alternatives if c.get("provider", "main") != chosen.get("provider", "main")]
   alternative = min(others or alternatives, default=None, key=lambda c: (
-    c["expected_processed_tokens"] > ceiling, c in deferred,
-    max(0, c["expected_processed_tokens"] - ceiling), rank_key(c, desired_tier)))
+    c not in pool, c["expected_processed_tokens"] > ceiling, c in deferred,
+    max(0, c["expected_processed_tokens"] - ceiling), ranks(c)))
   reason = "only eligible route"
   alternate = None
   if alternative is not None:
     alternate = {k: alternative.get(k) for k in
-                 ("action", "agent", "provider", "model", "effort", "expected_processed_tokens", "estimate_source")}
+                 ("action", "agent", "provider", "model", "effort", "expected_processed_tokens", "estimate_source", "funding",
+                  "expected_parent_tokens", "parent_estimate_source", "expected_parent_calls")}
     alternate["remaining_percent"] = alternative["quota"].get("remaining_percent")
-    if alternative["expected_processed_tokens"] > ceiling:
+    if parent_ceiling is not None and alternative["expected_parent_tokens"] > parent_ceiling:
+      reason = "less expected parent work through acceptance"
+    elif alternative not in pool:
+      reason = "fewer expected parent calls to obtain a complete deliverable"
+    elif alternative["expected_processed_tokens"] > ceiling:
       reason = "alternative exceeds the expected-work band"
     elif alternative in deferred:
       reason = "alternative has low measured quota headroom"
     else:
-      criteria = ("capability tier", "workflow preference", "model-family preference", "model generation", "provider default",
+      criteria = ("capability tier", "measured subscription headroom for bounded review", "workflow preference", "model-family preference", "model generation", "provider default",
                   "default model", "quota reset", "quota headroom", "expected work")
       reason = next((criterion for criterion, first, second in
-                     zip(criteria, rank_key(chosen, desired_tier), rank_key(alternative, desired_tier))
+                     zip(criteria, ranks(chosen), ranks(alternative))
                      if first != second), "equally ranked; configured order")
-  return chosen, {**SELECTION_POLICY, "eligible_candidates": len(candidates), "within_cost_band": len(close) + len(deferred),
+  return chosen, {**SELECTION_POLICY, "objective": objective,
+    "order": ("eligible routes, expected parent work band, " + SELECTION_POLICY["order"]
+              if parent_ceiling is not None else SELECTION_POLICY["order"]),
+    "within_parent_band": within_parent_tokens if parent_ceiling is not None else None,
+    "parent_call_ceiling": round(calls_ceiling, 2) if calls_ceiling is not None else None,
+    "parent_token_ceiling": round(parent_ceiling) if parent_ceiling is not None else None,
+    "eligible_candidates": len(candidates), "within_cost_band": len(close) + len(deferred),
     "alternative": alternate, "deciding_factor": reason,
     "deferred_low_headroom": sorted({c.get("provider", "main") for c in deferred}),
     "minimum_expected_tokens": best, "expected_token_ceiling": round(ceiling),

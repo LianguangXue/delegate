@@ -2,6 +2,8 @@
 from pathlib import Path
 from typing import Any
 import os
+import hashlib
+import stat
 import re
 import shlex
 import time
@@ -35,6 +37,27 @@ def _current_source_digest() -> str | None:
     return runtime_image.digest(files) if files else None
   except OSError:
     return None
+
+
+def managed_reports(root: Path, jid: str, job: dict[str, Any]) -> list[Path]:
+  """Select only owned, immutable automatic report copies from a job already eligible for GC."""
+  directory = root / "reports"
+  if directory.is_symlink() or job.get("id") != jid or not isinstance(job.get("managed_report_digests"), list):
+    return []
+  matches = []
+  for digest in job.get("managed_report_digests", []):
+    if not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
+      continue
+    path = directory / ("auto-" + st.key(job["id"]) + "-" + digest + ".md")
+    try:
+      fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+      with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and hashlib.file_digest(stream, "sha256").hexdigest() == digest:
+          matches.append(path)
+    except OSError:
+      continue
+  return matches
 
 
 def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, Any]:
@@ -105,6 +128,7 @@ def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, 
     counts = {
       "jobs": 0,
       "deliveries": 0,
+      "managed_reports": 0,
       "logs": 0,
       "plans": 0,
       "wal": 0,
@@ -141,6 +165,9 @@ def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, 
       removed_job_ids.add(jid)
       file_targets.append(job_path)
       counts["jobs"] += 1
+      reports = managed_reports(root, jid, record)
+      file_targets.extend(reports)
+      counts["managed_reports"] += len(reports)
       delivery = root / ("delivery-" + jid + ".json")
       if delivery.is_file() and not delivery.is_symlink():
         file_targets.append(delivery)

@@ -61,8 +61,7 @@ DESCRIPTIONS = {
     "for all delegate tools."
   ),
   "delegate_exchange": (
-    "Quota-first am work protocol (no model calls): publish/search/get artifacts, "
-    "watch/poll/ack receipts, stage evidence, bounded Q&A."
+    "Search evidence or discover consenting main sessions by project. offer/withdraw, consult, read/reply, notices. No model launch."
   ),
   "delegate_inspect": (
     "Check workspace/liveness/checkpoint freshness, checkpoint validated files, "
@@ -76,12 +75,7 @@ DESCRIPTIONS = {
     "Begin/update/finish/report task usage ledger or compare frozen case_key runs. "
     "accepted_jobs records inspected child acceptance; classification freezes after dispatch."
   ),
-  "delegate_plan": (
-    "Pre-dispatch route/effort/quota planner. Pass per-subtask task_profile "
-    "(kind, scope, uncertainty, risk, validation, optional reasoning/requires_shell/reason) "
-    "with complexity omitted/auto. DeepSeek defaults to deepseek-flash; reserve Codex astra "
-    "strictly for complex tasks. Supports permissions, writable_roots, and network_access."
-  ),
+  "delegate_plan": "Compare authorized routes and effort using task_profile, required capabilities and current quota.",
   "delegate_budget": (
     "Read cached Claude/Codex quota pressure and routing advice. "
     "Set claude_remaining_percent only from explicit user /usage."
@@ -99,14 +93,10 @@ DESCRIPTIONS = {
     "ONLY on user request (never store raw secrets)."
   ),
   "delegate_run": (
-    "Auto compares eligible backends and reports selection.reason plus an alternative. Exact model/effort constrain auto. "
-    "DeepSeek defaults to deepseek-flash (avoid v4-pro unless requested). On Codex, use terra (simple) "
-    "or sol medium/high (standard); reserve astra STRICTLY for genuinely complex tasks (architecture, "
-    "system-wide high risk, or unverified high risk/uncertainty) with escalate=true under sol-first. "
-    "Pass task_profile, omit/auto complexity, declare required_files/output_files/requirements, and set "
-    "permissions ('auto'|'read-only'|'workspace-write'|'workspace-shell'|'network-shell'|'full-access'), "
-    "writable_roots, network_access. Dirty Git repos need source_inputs/snapshot_required_files=true. "
-    "Prefer notify=true for multi-minute work, resume_job for fixes; verify output with evidence."
+    "Reuse request_id on retry; follow next_action/next_call. Auto compares eligible backends. Pins constrain selection. "
+    "Pass task, acceptance, cwd, task_profile and required capabilities. For dirty builds declare source_inputs. "
+    "Prefer notify=true for long work. Use detail=true on job status for diagnostics. "
+    "DeepSeek defaults to flash; Codex terra/sol cover routine work, Astra requires genuine complexity and policy authorization."
   ),
   "delegate_job": (
     "Manage jobs (list/status/result/watch/inspect/runtime/extend/tell/cancel/detach/archive/verify). "
@@ -143,6 +133,10 @@ def tool_list() -> list[dict[str, Any]]:
       properties[param.name] = schema(hints[param.name])
       if param.default is inspect.Parameter.empty:
         required.append(param.name)
+    if name == "delegate_exchange":
+      properties["action"]["enum"] = list(exchange.ACTIONS)
+      properties["payload"]["description"] = ("offer {project,subject}; discover {project,query?,host?}; configure {task_id,enabled}; "
+        "consult {project,task_id,target_session,question}; read {id}; reply {id,reply}. session_id is always the caller.")
     if "requirements" in properties:
       properties["requirements"] = capabilities.input_schema()
     if "execution_profile" in properties:
@@ -266,7 +260,25 @@ def tool_list() -> list[dict[str, Any]]:
         "(agent/model/effort/task/acceptance/rationale/cwd/permissions/inputs)."
       )
       properties["token_budget"]["description"] = "Observed-token admission gate (>0 required for loop mode)."
+    if "auto_extend" in properties:
+      properties["auto_extend"] = {"type": ["object", "null"], "additionalProperties": False,
+        "properties": {k: {"type": "integer", "minimum": 1} for k in ("seconds", "max_observed_tokens")},
+        "required": ["seconds", "max_observed_tokens"]}
+    if "request_id" in properties:
+      properties["request_id"] = {"anyOf": [{"type": "null"}, {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,100}$"}],
+        "description": "Stable per-session submission ID. Keep it on retries and CLI/MCP reconnects. "
+                       "For intentional independent read-only opinions use distinct IDs and blind_context=true."}
+    if name == "delegate_job":
+      properties["action"] = {"type": "string", "default": "list", "enum": [
+        "list", "status", "result", "watch", "inspect", "runtime", "extend", "tell", "cancel", "detach", "archive", "verify"]}
+      properties["verdict"] = {"type": "string", "enum": list(at.REPORT_VERDICTS),
+        "description": "For verify only. accepted = usable report, needs-work = revise it, blocked = could not deliver. "
+                       "subject_verdict separately describes the reviewed subject."}
     if name == "delegate_run":
+      required = [k for k in required if k not in {"agent", "model", "effort", "rationale"}]
+      for k in ("agent", "model", "effort"):
+        properties[k]["default"] = "auto"
+      properties["agent"]["description"] = "Omit for bounded low-risk read-only text inspection or copy-ux; otherwise select auto or an exact role."
       properties["work_item"]["description"] = "Omit for deterministic intent key, or pass stable ID for retries."
     if name == "delegate_task":
       properties["action"] = {
@@ -293,7 +305,23 @@ def dispatch(name: str, arguments: dict[str, Any]) -> Any:
     return {"host": state.get("host_kind"), "parent_provider": provider,
             "parent_quota": service.quota(provider, session_id=arguments["session_id"]) if provider else {"status":"unknown"},
             "parent_token_meter": "unavailable; use native host metrics"}
-  return TOOL_FUNCTIONS[name](**arguments)
+  if name == "delegate_run":
+    if "agent" not in arguments:
+      service.qualify_implicit_route(arguments)
+    arguments = {"agent": "auto", "model": "auto", "effort": "auto", "rationale": "Route under current task policy",
+                 **arguments}
+  value = TOOL_FUNCTIONS[name](**arguments)
+  action = arguments.get("action", "list")
+  if (isinstance(value, dict) and value.get("id") and value.get("status") and not arguments.get("detail")
+      and (name == "delegate_run" and not value.get("result_view") and "result" not in value
+           or name == "delegate_job" and action in {"status", "watch", "detach"})):
+    return result_delivery.job_head(value, arguments.get("since", ""))
+  if (name == "delegate_job" and isinstance(value, dict) and not arguments.get("detail")
+      and (action == "verify" or (action == "result" and value.get("result_unchanged")))):
+    return {k: value[k] for k in ("id", "session_id", "status", "review", "subject_verdict", "review_followup",
+      "result_view", "result_text_included", "result_unchanged", "result_sha256", "result_delivery_complete",
+      "next_result_call", "full_result_call", "error", "recovery_advice") if k in value}
+  return value
 
 
 def stop_feedback(session_id: str, stop_hook_active: bool) -> str:
@@ -379,9 +407,17 @@ def hook(payload: dict[str, Any]) -> dict[str, Any]:
     return {}  # Metering must never extend Stop or inject parent instructions into children.
   state = st.session(session_id)
   notes = []
+  peer = exchange.pending_notice(session_id, state) if event in {"SessionStart", "UserPromptSubmit", "PostToolUse"} else None
+  peer_note = ("Peer consultation " + peer["kind"] + " is ready. Read the addressed record with " +
+               json.dumps(peer["next_call"], ensure_ascii=True)) if peer else ""
+  if peer_note:
+    notes.append(peer_note)
   if migration_notice:
     notes.append(migration_notice)
   if event == "SessionStart":
+    if state.get("mode") != "off":
+      notes.append("For a question another parent already investigated, use delegate_exchange discover in its project. "
+                   "Use offer to accept bounded consultations.")
     for lid in state.get("loops", [])[-50:]:
       loop_note = persistent_tasks.notice(persistent_tasks.load(lid), force=True)
       if loop_note:
@@ -413,8 +449,8 @@ def hook(payload: dict[str, Any]) -> dict[str, Any]:
     if event in {"SessionStart", "UserPromptSubmit"}:
       return {"hookSpecificOutput": {"hookEventName": event, "additionalContext":
         "Delegate session_id=" + session_id + ". This task is classified trivial: handle it directly; "
-        "avoid planning/worker startup overhead. Usage is metered locally."}}
-    return {}
+        "avoid planning/worker startup overhead. Usage is metered locally." + ("\n" + peer_note if peer_note else "")}}
+    return {"hookSpecificOutput":{"hookEventName":event,"additionalContext":peer_note}} if peer_note else {}
   context_sig = json.dumps([
     runtime_image.VERSION, state["mode"], state.get("mode_revision", 0), state["strategy"], state["agents"]
   ], separators=(",", ":"))
@@ -548,10 +584,27 @@ def mcp() -> None:
     caller_host=hosts.caller_host(""),
   )
 
+  registered_parents: set[str] = set()
+
   def local_call(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    native_host = hosts.caller_host() in hosts.NATIVE_HOSTS
     try:
+      if (native_host and name == "delegate_exchange" and arguments.get("action") in exchange.PEER_ACTIONS | {"inbox","reply"}
+          and arguments.get("session_id") not in registered_parents):
+        raise ValueError("Call delegate_host on this connection with your own native ID before consulting another session")
       value = dispatch(name, arguments)
-      return {"content": [{"type": "text", "text": result_delivery.wire(value)}]}
+      if native_host and name == "delegate_host":
+        registered_parents.add(value["session_id"])
+      text = result_delivery.wire(value)
+      if (hosts.caller_host() in hosts.NATIVE_HOSTS and name in {"delegate_host", "delegate_control", "delegate_job", "delegate_run"}
+          and isinstance(value, dict) and len(text.encode()) <= 20000):
+        sid = arguments.get("session_id") or value.get("session_id")
+        if sid in registered_parents and (event := exchange.pending_notice(sid, st.session(sid))):
+          text = result_delivery.serialize({**json.loads(text), "peer_notice":event})
+      delivery.record_tool_reply(name, value, text)
+      return {"content": [{"type": "text", "text": text}]}
+    except at.JobActionError as exc:
+      return {"isError": True, "content": [{"type": "text", "text": result_delivery.serialize(exc.details)}]}
     except Exception as exc:
       return {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
 
@@ -582,6 +635,7 @@ def mcp() -> None:
           if hosts.caller_host("") in hosts.NATIVE_HOSTS:
             result["instructions"] = (
               "Call delegate_host once per conversation; retain its session_id for all tools. "
+              "Submit each dispatch with a stable request_id; on retry reuse the same ID and follow next_call. "
               "Collect/validate every required result. Parent usage is not metered; no Claude idle hook "
               "exists here. Delegated workers cannot recursively delegate."
             )

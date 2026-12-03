@@ -8,7 +8,7 @@ import storage as st
 from lifecycle import alive
 
 CAPABILITIES = ['model-deny', 'sol-first', 'snapshot-required-files']
-OPTIONAL_CAPABILITIES = ['mcp-hot-reload']
+OPTIONAL_CAPABILITIES = ['mcp-hot-reload', 'idempotent-dispatch']
 MINIMUM = (0, 26, 0)
 
 

@@ -351,7 +351,7 @@ def server_identity() -> dict[str, Any] | None:
 
 
 def control(session_id: str, action: str = "status", agents: list[str] | None = None,
-            strategy: str | None = None) -> dict[str, Any]:
+            strategy: str | None = None, detail: bool = False) -> dict[str, Any]:
   """Change only one session; off never cancels existing tasks."""
   if action not in {"status", "on", "off", "manual", "gc"}:
     raise ValueError("action must be status/on/off/manual/gc")
@@ -373,11 +373,20 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
       if strategy is not None:
         state["strategy"] = strategy
       st.save_session(session_id, state)
-    return {"session_id": session_id, **state, "configured_agents": cfg["agents"],
+    public = {k: v for k, v in state.items() if k != "dispatch_requests"}
+    if detail:
+      public["configured_agents"] = cfg["agents"]
+    else:
+      for key in ("jobs", "pending_jobs", "pending_jobs_seen"):
+        public[key + "_count"] = len(public.pop(key, []) or [])
+      public.pop("runtime_handshakes", None)
+      public["enabled_agents"] = [n for n, a in cfg["agents"].items() if a["enabled"]]
+    return {"session_id": session_id, **public,
           "server_runtime": {"scripts": str(Path(__file__).resolve().parent),
             "version": runtime_image.VERSION,
             "capabilities": [
               *runtime_gate.CAPABILITIES,
+              "idempotent-dispatch",
               "subagent-permissions",
               "quota-efficiency-v26-6",
               "parent-sandbox-controls-v26-7",
@@ -406,11 +415,12 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
             "override": "Parent permissions/writable_roots/network_access set subagent sandbox and tool scope",
           },
           "model_policy": {"preferences": policy.PREFERENCES, "max_auto_effort": policy.MAX_AUTO_EFFORT,
-            "selection": policy.SELECTION_POLICY, "enforcement": cfg.get("model_policy", {}),
+            "selection": {**policy.SELECTION_POLICY, "objective": cfg["routing"]["objective"]}, "enforcement": cfg.get("model_policy", {}),
             "assessment": "Parent reasons once using task_profile; no classifier model call. Explicit model/effort remain authoritative."},
           "persistent_tasks": state.get("loops", []),
           "routing": ({"mode":"host-aware planning", "parent_provider":state.get("parent_provider") or "unknown"}
             if state.get("host_kind") in hosts.NATIVE_HOSTS else budget.recommendation(session_id)),
+          "optimization_objective": cfg["routing"]["objective"],
           "configuration": str(st.root() / "config.json"), "default_for_new_sessions": cfg.get("default_mode", "off")}
 
 
@@ -430,6 +440,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
   routing = {**budget.DEFAULTS, **cfg.get("routing", {})}
   if set(routing) - set(budget.DEFAULTS) or type(routing["prefer_external_when_unknown"]) is not bool:
     raise ValueError("Invalid routing policy")
+  if routing["objective"] not in ("parent-work", "total-work"):
+    raise ValueError("routing.objective must be parent-work or total-work")
   low, critical = routing["claude_low_remaining_percent"], routing["claude_critical_remaining_percent"]
   if not budget.valid_percent(low) or not budget.valid_percent(critical) or not critical <= low:
     raise ValueError("Invalid Claude routing thresholds")
@@ -622,13 +634,13 @@ def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
 def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
   """Return compact public job information without repeatedly sending task context."""
   fields = (
-    "id", "session_id", "agent", "provider_name", "model", "effort", "rationale", "status",
+    "id", "session_id", "request_id", "agent", "provider_name", "model", "effort", "rationale", "status",
     "task_id", "work_item", "review_round_number", "review_of", "plan_id", "route_origin", "complexity", "category", "permissions", "writable_roots",
     "workflow", "blind_context", "review_gate", "estimated_lines", "blind_context_warning",
     "created_at", "finished_at", "cwd", "source_cwd", "thread_id", "turn_id", "error", "result",
     "report_source", "trace_message_count", "trace_storage_failed", "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
     "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "allow_commit",
-    "git_commit", "runtime_image", "timeout_warning", "workspace_setup", "recovery",
+    "git_commit", "runtime_image", "timeout_warning", "auto_extend", "auto_extension", "runtime_stop_detail", "workspace_setup", "recovery",
     "await_completion", "delivery_check", "execution_environment", "selection", "source_inputs",
     "source_snapshot", "task_profile", "task_assessment", "worker_wait", "worker_wait_total_seconds",
     "progress_file", "wait_checkpoint", "progress_checkpoint", "last_wait_artifact", "computation_progress",
@@ -723,6 +735,9 @@ def plan_task(
   requested_effort: str = "auto",
   task_hint: str = "",
   progress_file: str | None = None,
+  request_id: str | None = None,
+  resume_job: str | None = None,
+  auto_extend: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
   """Plan subtask routing and attach zero-token advisory dispatch guidance.
 
@@ -760,6 +775,8 @@ def plan_task(
   Raises:
     ValueError: If planning or advisory arguments fail validation.
   """
+  if auto_extend is not None:
+    runtime.validate_auto_extend(auto_extend, runtime.PARENT_WARNING_MIN_RUNTIME, st.config()["max_timeout_seconds"])
   st.key(session_id)
   if progress_file is not None:
     progress_file, output_files = _progress_output(progress_file, output_files)
@@ -796,6 +813,9 @@ def plan_task(
     "requested_model": requested_model,
     "requested_effort": requested_effort,
     "task_hint": task_hint,
+    "metered_extension": auto_extend is not None,
+    "request_id": request_id,
+    "resume_job": resume_job,
   }
   for key, val in extra_candidates.items():
     if key in plan_params and plan_params[key].kind != inspect.Parameter.VAR_KEYWORD:
@@ -829,7 +849,53 @@ def plan_task(
   plan_id = decision.get("id")
   if isinstance(plan_id, str) and (st.root() / ("plan-" + plan_id + ".json")).is_file():
     st.write("plan-" + plan_id + ".json", enriched)
-  return enriched
+  return _dispatch_receipt(session_id, enriched)
+
+
+def qualify_implicit_route(arguments: dict[str, Any]) -> None:
+  """Permit omitted targets only on the bounded read pilot; all spending still goes through run admission."""
+  profile = policy.normalize(arguments.get("task_profile"))
+  sensitive = advisory.is_sensitive_scope(input_contract.normalize(arguments.get("required_files"), "required_files"),
+    " ".join(str(arguments.get(k, "")) for k in ("task", "acceptance", "context")))
+  if (not policy.lightweight_read(profile, arguments.get("workflow", "auto"), sensitive)
+      or optimizer.normalize_operation(arguments.get("operation", "read")) != "read"
+      or arguments.get("permissions", "auto") not in {"auto", "read-only"}
+      or arguments.get("execution_profile", "auto") not in {"auto", "sandboxed"}
+      or arguments.get("complexity") == "complex"
+      or any(arguments.get(k) for k in ("escalate", "review_of", "blind_context", "writable_roots", "network_access", "allow_commit", "output_files",
+        "source_inputs", "snapshot_required_files", "progress_file", "resume_job", "plan_id", "auto_extend"))
+      or any(capabilities.normalize(arguments.get("requirements")).values())):
+    raise ValueError("Omitting agent is for bounded low-risk read-only documentation, copy or inspection reviews. "
+                     "For other work specify agent (including auto) and the required capabilities.")
+
+
+def _job_category(category: str, plan: dict[str, Any], previous: dict[str, Any] | None,
+                  ledger: dict[str, Any] | None, profile: dict[str, Any] | None, workflow: str) -> str:
+  """Use the same classification to select with history and to record a new sample."""
+  value = category or plan.get("category") or (previous or {}).get("category") or (ledger or {}).get("category", "general")
+  if not category and not plan and not previous and value == "general":
+    value = (profile or {}).get("kind") or (workflow if workflow != "auto" else "general")
+  return value[:80]
+
+
+def _dispatch_receipt(session_id: str, receipt: dict[str, Any]) -> dict[str, Any]:
+  """Attach the next existing-job call to both admissions and work-item guard decisions."""
+  if receipt.get("status") and receipt.get("id"):
+    jid = receipt["id"]
+    active = receipt["status"] in ACTIVE
+  elif receipt.get("action") in {"wait", "collect", "reuse"}:
+    jid = receipt.get("job_id") or next(iter(receipt.get("job_ids", [])), None)
+    active = receipt["action"] == "wait"
+  else:
+    return receipt
+  if jid:
+    next_call = receipt.get("next_result_call")
+    if (next_call is None and not receipt.get("result_delivery_complete")
+        and receipt.get("next_action") not in {"await_notification", "waiter_running"}):
+      next_call = {"name": "delegate_job", "arguments": {
+        "session_id": session_id, "job_id": jid, "action": "status" if active else "result"}}
+    receipt.update(session_id=session_id, job_id=jid, next_call=next_call)
+  return receipt
 
 
 def run(session_id: str, agent: str, model: str, effort: str, task: str, acceptance: str,
@@ -847,7 +913,9 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
         permissions: str = "auto", writable_roots: list[str] | None = None,
         network_access: bool | None = None, workflow: str = "auto",
         blind_context: bool = False, review_gate: bool = False,
-        estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None) -> dict[str, Any]:
+        estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
+        request_id: str | None = None,
+        auto_extend: dict[str, Any] | None = None) -> dict[str, Any]:
   """Dispatch under the resume guard, then wait without blocking worker archival.
 
   Args:
@@ -864,6 +932,7 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
     timeout_seconds: Total wall-clock cap (``0`` for unbounded).
     resume_job: Optional prior finished job ID to continue.
     work_item: Optional logical work-item key.
+    request_id: Stable per-session identifier for a single dispatch, reusable on transport retries.
     plan_id: Optional precomputed plan identifier.
     category: Optional subtask category label.
     complexity: Optional minimum complexity label.
@@ -916,10 +985,27 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
   arguments = locals().copy()
   arguments.pop("background")
   arguments.pop("wait_seconds")
-  receipt = _dispatch(**arguments)
+  if request_id is None:
+    receipt = _dispatch(**arguments)
+  else:
+    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id):
+      raise ValueError("request_id must contain 1..100 letters, digits, underscores or hyphens")
+    signature = registration.fingerprint(arguments)
+    with registration.submission(session_id):
+      prior = registration.previous_submission(session_id, request_id, signature)
+      if prior is None:
+        receipt = _dispatch(**arguments, request_signature=signature)
+      else:
+        receipt = {**summary(reconcile(prior["id"])), "dispatch_state": "replayed"}
   if wait_seconds and receipt.get("id") and "action" not in receipt:
-    return jobs(session_id, "result", receipt["id"], wait_seconds=wait_seconds)
-  return receipt
+    waited = jobs(session_id, "result", receipt["id"], wait_seconds=wait_seconds)
+    waited.update({k: receipt[k] for k in ("request_id", "dispatch_state") if k in receipt})
+    receipt = waited
+  if receipt.get("action") and not receipt.get("status"):
+    receipt.update(dispatch_state="not_created", session_id=session_id)
+    if request_id is not None:
+      receipt["request_id"] = request_id
+  return _dispatch_receipt(session_id, receipt)
 
 
 def start(session_id: str, agent: str, model: str, effort: str, task: str, acceptance: str,
@@ -937,7 +1023,9 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
           snapshot_required_files: bool | None = None, permissions: str = "auto",
           writable_roots: list[str] | None = None, network_access: bool | None = None,
           workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
-          estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None) -> dict[str, Any]:
+          estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
+        request_id: str | None = None,
+        auto_extend: dict[str, Any] | None = None) -> dict[str, Any]:
   """Start a delegated task via ``run()`` with optional workflow/blind/review-gate contracts.
 
   Args:
@@ -954,6 +1042,7 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
     timeout_seconds: Total wall-clock cap (``0`` for unbounded).
     resume_job: Optional prior finished job ID to continue.
     work_item: Optional logical work-item key.
+    request_id: Stable per-session identifier for a single dispatch, reusable on transport retries.
     plan_id: Optional precomputed plan identifier.
     category: Optional subtask category label.
     complexity: Optional minimum complexity label.
@@ -1009,10 +1098,13 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         permissions: str = "auto", writable_roots: list[str] | None = None,
         network_access: bool | None = None, workflow: str = "auto",
         blind_context: bool = False, review_gate: bool = False,
-        estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None) -> dict[str, Any]:
+        estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
+        request_id: str | None = None, request_signature: str = "",
+        auto_extend: dict[str, Any] | None = None) -> dict[str, Any]:
   """Validate authorization and selection, then start a detached bounded worker."""
   st.key(session_id)
   workflow = _validate_advisory_args(workflow, blind_context, review_gate, estimated_lines)
+  independent = bool(request_id and (blind_context or workflow == "dual-plan") and not resume_job and not review_of)
   launch = persistent_tasks.context(session_id)
   operation = optimizer.normalize_operation(operation)
   permissions = capabilities.normalize_permissions(permissions)
@@ -1097,6 +1189,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   if type(one_shot) is not bool or type(await_completion) is not bool:
     raise ValueError("one_shot and await_completion must be booleans")
   cfg = st.config()
+  runtime.validate_auto_extend(auto_extend, timeout_seconds, cfg["max_timeout_seconds"])
   if previous and agent != "auto" and previous["agent"] != agent:
     raise ValueError("Resume must use the same session and role")
   if previous and task_profile is None:
@@ -1185,14 +1278,15 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         required_files, output_files, input_paths, source_inputs_base, snapshot_required_files,
         permissions, norm_roots, net_req))
     decision = plan_task(
-      session_id, work_item, operation, estimated_main_tokens, len(context),
+      session_id, work_item, operation, estimated_main_tokens, len(task) + len(acceptance) + len(context),
       complexity=complexity, category=category, requirements=requirements,
       execution_profile=execution_profile, task_profile=task_profile, cwd=str(workdir),
       required_files=required_files, output_files=output_files, escalate=escalate,
       permissions=permissions, writable_roots=norm_roots, network_access=net_req,
       workflow=workflow, blind_context=blind_context, review_gate=review_gate,
       estimated_lines=estimated_lines, requested_model=model, requested_effort=effort,
-      task_hint=task, progress_file=progress_file,
+      task_hint=task, progress_file=progress_file, request_id=request_id if independent else None, resume_job=resume_job,
+      auto_extend=auto_extend,
     )
     if decision["action"] != "delegate":
       return decision
@@ -1210,6 +1304,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
                      ". Use delegate_catalog(provider_name=...) for roles/models/efforts")
   provider_name = configured_role["provider"]
   provider = cfg["providers"][provider_name]
+  if auto_extend is not None and provider["kind"] != "codex":
+    raise ValueError("auto_extend requires a Codex worker with live per-job token counters")
   if not provider["enabled"]:
     raise ValueError("Provider is disabled")
   role = capabilities.effective_role(
@@ -1236,7 +1332,10 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       if state["mode"] != "auto" or not current_role.get("automatic"):
         raise ValueError("Delegation is off/manual or this role is manual-only; explicit one-shot request required")
       if not automatic_allowed(current_role, workflow, role["workspace"]):
-        raise ValueError("Automatic role is outside its configured workflow/workspace scope")
+        allowed = ", ".join(current_role.get("automatic_workflows") or [])
+        raise ValueError("Automatic role is outside its configured workflow/workspace scope: "
+                         f"{agent} allows {allowed} in {current_role['workspace']}; requested {workflow} "
+                         f"in {role['workspace']}. Choose an eligible role/workflow for the actual task.")
     if state["agents"] is not None and agent not in state["agents"]:
       raise ValueError("Agent is outside this session's allowed pool")
     if launch and agent not in launch["authorized_agents"]:
@@ -1328,8 +1427,11 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     requested = {"model": model, "effort": effort}
     model, effort = optimizer.role_pair(role, provider, catalog(provider_name), model, effort,
                                         complexity, provider_name, last_attempt, escalate=escalate,
-                                        recommended_effort=assessment.get("recommended_effort", ""))
-    selection = {"requested": requested, "model": model, "effort": effort, "complexity": complexity,
+                                        recommended_effort=assessment.get("recommended_effort", ""), agent_name=agent,
+                                        parent_task={"category": _job_category(category, selection_plan, previous, selection_task, task_profile, workflow),
+                                          "complexity": complexity,
+                                          "parent_host": selection_state.get("host_kind", "claude")})
+    selection = {"requested": requested, "objective": cfg["routing"]["objective"], "model": model, "effort": effort, "complexity": complexity,
                  "model_family": policy.family(model), "assessment": assessment,
                  "scope": "Selected role/provider only; capability tiers are heuristics"}
   rejection = dispatch_policy.reason(model, role, provider, escalate, last_attempt, cfg, complexity=complexity)
@@ -1386,9 +1488,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   st.key(work_item)
   classification = st.read("plan-" + st.key(plan_id) + ".json", {}) if plan_id else {}
   job_complexity = complexity or classification.get("complexity") or (previous or {}).get("complexity") or parent_task["complexity"]
-  job_category = category or classification.get("category") or (previous or {}).get("category") or parent_task["category"]
-  if not classification and not previous and not category and job_category == "general":
-    job_category = (task_profile or {}).get("kind") or (workflow if workflow != "auto" else "general")
+  job_category = _job_category(category, classification, previous, parent_task, task_profile, workflow)
   if previous and workflow == "auto" and previous.get("workflow"):
     workflow = previous["workflow"]
   value = {"execution_environment": execution, "runtime_image": image, "inference_state": "not_started",
@@ -1418,6 +1518,11 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
            "resume_job": resume_job, "thread_id": previous["thread_id"] if previous else None,
            "backend_config_dir": previous.get("backend_config_dir") if previous else None,
            "usage_before": usage_baseline}
+  if auto_extend is not None:
+    value["auto_extend"] = auto_extend
+  if request_id is not None:
+    value.update(request_id=request_id, request_signature=request_signature,
+                 independent_review=independent and resolved_permissions == "read-only" and not launch)
   if launch:
     value.update(loop_id=launch["loop_id"], loop_cycle=launch["cycle"], loop_attempt=launch["attempt"], loop_launch_key=launch["key"])
   for active_id in st.read("active.json", []):
@@ -1427,13 +1532,14 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     state = st.session(session_id)
     authorize(state)
     active = [j for j in st.read("active.json", []) if st.job(j)["status"] in ACTIVE]
+    if decision := optimizer.validate_locked(parent_task, value, plan_id):
+      return decision
     if len(active) >= cfg["max_concurrency"]:
       raise ValueError("Global concurrency limit reached; collect existing work first")
     if len(state["jobs"]) >= cfg["max_session_jobs"]:
       raise ValueError("Session job limit reached; change the limit explicitly to continue")
     if previous and any(st.job(j).get("thread_id") == previous["thread_id"] for j in active):
       raise ValueError("This backend thread already has an active job")
-    optimizer.validate_locked(parent_task, value, plan_id)
     if launch:
       persistent_tasks.validate_launch_locked(launch, value)
     st.write("active.json", active)
@@ -1442,11 +1548,13 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     child = subprocess.Popen([sys.executable, str(Path(image["path"]) / "worker.py"), job_id],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
-    st.update_job(job_id, worker_pid=child.pid, worker_identity=identity(child.pid))
-  except Exception as exc:
-    st.update_job(job_id, status="failed", error=str(exc), finished_at=time.time())
-    raise
-  return summary(st.job(job_id))
+  except OSError as exc:
+    # Registration already succeeded. Return its coordinates even when the OS refused the worker.
+    failed = st.update_job(job_id, status="failed", error=str(exc), finished_at=time.time(),
+                           inference_state="not_started", failure_kind="infrastructure")
+    return {**summary(failed), "dispatch_state": "created"}
+  st.update_job(job_id, worker_pid=child.pid, worker_identity=identity(child.pid))
+  return {**summary(st.job(job_id)), "dispatch_state": "created"}
 
 
 def _compact_job_item(value: dict[str, Any]) -> dict[str, Any]:
@@ -1454,7 +1562,7 @@ def _compact_job_item(value: dict[str, Any]) -> dict[str, Any]:
   item = {
     k: value[k]
     for k in (
-      "id", "session_id", "task_id", "work_item", "review_of", "review_round_number", "route_origin", "status", "agent",
+      "id", "session_id", "request_id", "task_id", "work_item", "review_of", "review_round_number", "route_origin", "status", "agent",
       "provider_name", "model", "effort", "permissions", "review", "subject_verdict",
       "collected_at", "created_at", "finished_at",
     )
@@ -1472,11 +1580,12 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
          wait_seconds: int = 0, verdict: str = "", evidence: str = "", detail: bool = False,
          timeout_seconds: int | None = None, extend_seconds: int | None = None,
          result_offset: int = 0, result_limit: int = result_delivery.DEFAULT_LIMIT,
-         result_sha256: str = "", result_view: str = "auto", subject_verdict: str | None = None, subject_evidence: str = "") -> Any:
+         result_sha256: str = "", result_view: str = "auto", subject_verdict: str | None = None, subject_evidence: str = "",
+         since: str = "") -> Any:
   """List, inspect, interrupt, steer, or record parent verification of a task."""
-  if not isinstance(subject_evidence, str) or (subject_evidence and subject_verdict is None):
-    raise ValueError("subject_evidence requires an explicit subject_verdict")
-  if subject_verdict is not None and (action != "verify" or subject_verdict not in at.SUBJECT_VERDICTS):
+  if since and (action != "status" or not isinstance(since, str) or not re.fullmatch(r"[0-9a-f]{20}", since)):
+    raise ValueError("since must be a status_cursor from delegate_job status")
+  if action != "verify" and (subject_verdict is not None or subject_evidence or not isinstance(subject_evidence, str)):
     raise ValueError("subject_verdict is only for verify and must be passed, needs-work, or blocked")
   state = st.session(session_id)
   if action == "list":
@@ -1579,6 +1688,10 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
           f"delegate_job(action='watch', job_id='{job_id}') and run `{wait_cmd}` in host background."
         )
       return payload
+    if result_view == "auto" and not detail and not result_offset and not result_sha256 and value["status"] in ACTIVE - {"orphaned"}:
+      active = result_delivery.job_head(summary(value))
+      return _with_wait_hint({**active, "result_view": "status", "result_text_included": False,
+                              "result_delivery_complete": False})
     if result_view == "file":
       if value["status"] in ACTIVE - {"orphaned"}:
         return _with_wait_hint(result_delivery.receipt(value))
@@ -1590,6 +1703,9 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
       return _with_wait_hint(result_delivery.trace_receipt(value))
     if result_view == "auto" and not result_offset and not result_sha256 and ranges:
       return result_delivery.receipt(value, unchanged=True)
+    if result_view == "auto" and not detail and not result_offset and not result_sha256 and value["status"] == "completed":
+      if brief := result_delivery.report_brief(value.get("result") or ""):
+        return result_delivery.deliver_brief(value, brief)
     result = summary(value, result=True)
     if not detail:
       usage = accounting.job_usage(value)
@@ -1620,13 +1736,22 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
       st.write("job-" + st.key(job_id) + ".json", value)
     return summary(value)
   if action == "verify":
-    if value["status"] in ACTIVE or verdict not in {"accepted", "needs-work", "blocked"} or not evidence.strip():
-      raise ValueError("Verify requires a finished job, verdict, and concrete evidence")
+    if not isinstance(subject_evidence, str) or (subject_evidence and subject_verdict is None):
+      raise at.VerificationError(value, "subject_evidence", "subject_evidence requires an explicit subject_verdict")
+    if subject_verdict is not None and subject_verdict not in at.SUBJECT_VERDICTS:
+      raise at.VerificationError(value, "subject_verdict", "choose passed, needs-work, or blocked for the reviewed subject")
+    if value["status"] in ACTIVE:
+      raise at.VerificationError(value, "status", f"job is {value['status']}; wait for a terminal result", action="status")
+    if verdict not in at.REPORT_VERDICTS:
+      raise at.VerificationError(value, "verdict", "choose accepted, needs-work, or blocked for the delivered report")
+    if not isinstance(evidence, str) or not evidence.strip():
+      raise at.VerificationError(value, "evidence", "give concrete evidence from the job or your checks")
     with st.locked():
       value = st.job(job_id)
       if (verdict == "accepted" or subject_verdict == "passed") and (
           value["status"] != "completed" or value.get("error")):
-        raise ValueError("Only successfully completed jobs can supply an accepted report or passing subject")
+        field = "verdict" if verdict == "accepted" else "subject_verdict"
+        raise at.VerificationError(value, field, "Only successfully completed jobs can supply an accepted report or passing subject")
       if subject_verdict is not None:
         value["subject_evidence"] = (subject_evidence.strip() or evidence)[:4000]
       elif value.get("subject_verdict") and "subject_evidence" not in value:

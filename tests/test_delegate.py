@@ -372,7 +372,10 @@ class DelegationTests(unittest.TestCase):
 
   def test_mcp_schema_has_required_selection_and_acceptance(self) -> None:
     tool = next(t for t in delegate.tool_list() if t["name"] == "delegate_run")
-    self.assertTrue({"model", "effort", "rationale", "acceptance"} <= set(tool["inputSchema"]["required"]))
+    self.assertTrue({"session_id", "task", "acceptance", "cwd"} <= set(tool["inputSchema"]["required"]))
+    self.assertTrue({"agent", "model", "effort", "rationale"}.isdisjoint(tool["inputSchema"]["required"]))
+    for field in ("agent", "model", "effort"):
+      self.assertEqual(tool["inputSchema"]["properties"][field]["default"], "auto")
 
   def test_resume_requires_cleanup_receipt_and_unchanged_provider(self) -> None:
     old = service.run(**self.args, one_shot=True)

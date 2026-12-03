@@ -4,6 +4,7 @@ import os
 import re
 from typing import Any
 
+from agy_worker import pinned_effort
 import routing_policy
 import storage as st
 
@@ -495,6 +496,16 @@ def _pack(
   }
 
 
+def small_inline(lines: int | None, profile: dict[str, Any] | None, objective: str) -> bool:
+  """Keep genuinely small edits inline; a short diff can still require substantial validation."""
+  if lines is None or lines > INLINE_LINE_THRESHOLD:
+    return False
+  if objective == "parent-work" and profile:
+    return not (profile["validation"] in {"tests", "replay"} or profile.get("requires_shell")
+                or profile["scope"] != "bounded" or profile["risk"] == "high" or profile.get("reasoning") == "high")
+  return True
+
+
 def recommend(
   task: str,
   *,
@@ -563,7 +574,7 @@ def recommend(
 
   # 2. Break-even inline gate (handoff overhead > small edit / coupled / review-fix cost).
   if effective_wf not in {"gate-review", "dual-plan", "browser-research"}:
-    if estimated_lines is not None and estimated_lines <= INLINE_LINE_THRESHOLD:
+    if small_inline(estimated_lines, profile, cfg["routing"]["objective"]):
       return _pack(
         "keep_inline",
         effective_wf,
@@ -602,8 +613,9 @@ def recommend(
       and profile["scope"] == "bounded"
       and profile["risk"] == "low"
       and profile["uncertainty"] == "low"
+      and profile["validation"] == "inspection" and not profile.get("requires_shell")
     )
-    if _RE_TRIVIAL.search(text) or is_trivial_profile:
+    if (not profile or small_inline(0, profile, "parent-work")) and (_RE_TRIVIAL.search(text) or is_trivial_profile):
       return _pack(
         "keep_inline",
         effective_wf,
@@ -614,23 +626,24 @@ def recommend(
         reason="Trivial lookup/typo fix; keep inline with zero worker startup cost.",
       )
 
-  # 3. Single-owner specialist self-avoidance (caller is already the best owner).
-  if effective_wf == "frontend" and host == "claude":
+  # Under total-work, inline specialist execution can avoid a worker startup.
+  prefer_inline_specialist = cfg["routing"]["objective"] == "total-work"
+  if prefer_inline_specialist and effective_wf == "frontend" and host == "claude":
     return _pack(
       "keep_inline", "frontend", None, None, None, sensitive_scope=sensitive,
       reason="Claude already leads frontend/visual work; implement directly inline.",
     )
-  if effective_wf == "backend-module" and host == "codex":
+  if prefer_inline_specialist and effective_wf == "backend-module" and host == "codex":
     return _pack(
       "keep_inline", "backend-module", None, None, None, sensitive_scope=sensitive,
       reason="Codex already leads isolated backend/algorithm modules; keep inline.",
     )
-  if effective_wf == "browser-research" and host == "codex":
+  if prefer_inline_specialist and effective_wf == "browser-research" and host == "codex":
     return _pack(
       "keep_inline", "browser-research", None, None, None, sensitive_scope=sensitive,
       reason="Codex already leads multi-step browser/research flows; run inline.",
     )
-  if effective_wf == "bulk-cheap" and host == "dsh":
+  if prefer_inline_specialist and effective_wf == "bulk-cheap" and host == "dsh":
     return _pack(
       "keep_inline", "bulk-cheap", None, None, None, sensitive_scope=sensitive,
       reason="DeepSeek host is already low-cost; run bounded task inline.",
@@ -646,7 +659,7 @@ def recommend(
         "neon", "antigravity", role, prov, cfg, "gemini-4-neon-high",
       )
       return _pack(
-        "dual_opinion", "dual-plan", "agy-advisor", model, "high",
+        "dual_opinion", "dual-plan", "agy-advisor", model, pinned_effort(model) or "high",
         blind_context=True, sensitive_scope=sensitive,
         reason="Draft parent plan + run blind AGY second opinion from raw intent.",
       )
@@ -677,7 +690,7 @@ def recommend(
         "carbon", "antigravity", role, prov, cfg, "gemini-4-carbon-medium",
       )
       return _pack(
-        "delegate", "copy-ux", "agy-advisor", model, "medium", sensitive_scope=sensitive,
+        "delegate", "copy-ux", "agy-advisor", model, pinned_effort(model) or "medium", sensitive_scope=sensitive,
         reason="Polish UI copy/UX flow with Gemini; verify claims against behavior.",
       )
     target = "claude-reviewer" if _agent_usable("claude-reviewer", agents, providers, explicit_pool) else (
@@ -710,7 +723,7 @@ def recommend(
       "neon", "antigravity", role, prov, cfg, "gemini-4-neon-high",
     )
     return _pack(
-      "delegate", "frontend", "agy-builder", model, "high", sensitive_scope=sensitive,
+      "delegate", "frontend", "agy-builder", model, pinned_effort(model) or "high", sensitive_scope=sensitive,
       reason="Delegate visual/frontend build to AGY builder in isolated worktree.",
     )
 

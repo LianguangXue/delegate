@@ -47,11 +47,16 @@ ACCEPTANCE_POLICY = (
 
 OUTPUT_CONTRACT = (
   "OUTPUT CONTRACT\n"
+  "Carry the bounded task through its authorized validation. Return evidence the parent can inspect in one pass; "
+  "spell out the remaining decision when parent action is necessary. "
   "Keep the final report concise and structured to save parent context (target <= 1200 words unless "
   "acceptance explicitly requests a longer document): "
   "(1) 1-line outcome + compact acceptance table (PASS/FAIL/BLOCKED/NOT_RUN/CONFLICT + command/metric evidence); "
   "(2) changed/created relative paths with 1-line summaries (never paste entire modified files); "
-  "(3) unresolved risks, blockers, or exact next verification command."
+  "(3) unresolved risks, blockers, or exact next verification command. "
+  "For Markdown reports begin with the exact heading '## Delegate summary'. In at most 1800 characters "
+  "give the conclusion, acceptance outcomes, key evidence references, and anything still unverified. "
+  "Place additional detail under '## Details'. Honor a specifically requested output format."
 )
 
 
@@ -397,21 +402,23 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
         current = runtime.settings(job_id)
         deadline = runtime.deadline(current, started)
         last_control = now
-        if not stop_reason and runtime.warning_due(current, started, now):
+        if (not stop_reason and runtime.warning_due(current, started, now)
+            and not ((current.get("worker_wait") or {}).get("state") == "waiting"
+                     and (current.get("auto_extend") or deadline - now > 60))):
           warning = {"timeout_seconds": current["timeout_seconds"], "at": time.time(), "delivery": "pending"}
           st.update_job(job_id, timeout_warning=warning)
           waiter.close()
           waiter.drain(rpc)
           try:
             rpc.call("turn/steer", {"threadId": thread_id, "expectedTurnId": turn_id,
-              "input": [{"type": "text", "text": "Delegate deadline is approaching. Save incremental checkpoints now, "
+              "input": [{"type": "text", "text": "Delegate deadline is approaching. Deliver completed acceptance items now; save incremental checkpoints, "
                 "stop starting long work, report still-running commands and unfinished outputs. "
                 "Do not claim a background computation completed. Ask parent to extend timeout if needed."}]}, timeout=10)
             warning["delivery"] = "steered"
           except Exception as exc:
             warning.update(delivery="failed", error=str(exc))
           st.update_job(job_id, timeout_warning=warning)
-        if not stop_reason and (current["cancel_requested"] or now >= deadline):
+        if not stop_reason and (current["cancel_requested"] or now >= deadline or runtime.extension_budget_reached(current)):
           stop_reason = runtime.claim_stop(job_id, started)
           if stop_reason:
             stop_at = now
@@ -465,6 +472,8 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       if method == "item/completed":
         item = data.get("item", {})
         if item.get("type") == "commandExecution":
+          if item.get("exitCode") == 0:
+            st.update_job(job_id, last_completed_command_at=time.time())
           commands.pop(item.get("id"), None)
           st.update_job(job_id, active_commands=list(commands.values()))
         result_delivery.add_agent_message(messages, item)
@@ -485,7 +494,9 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
         before = value.get("usage_before", {})
         delta = {k: n - before.get(k, 0) for k, n in usage.get("total", {}).items()
                  if isinstance(n, (int, float))} if isinstance(before, dict) else None
-        st.update_job(job_id, usage=usage, usage_delta=delta)
+        st.update_job(job_id, usage=usage, usage_delta=delta, usage_observed_at=time.time())
+        if value.get("auto_extend"):
+          last_control = 0
       elif method == "turn/completed":
         turn = data["turn"]
         if turn["id"] != turn_id:
@@ -743,6 +754,11 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     dispatch_policy.check_job(current)
     capabilities.validate_grant(current)
 
+  if perms == "read-only":
+    prompt = ("AGY read-only review. Read files only inside this workspace: " + str(value["cwd"]) +
+      ". Paths cited inside a brief may refer outside it. Do not open those references. "
+      "Use the supplied evidence and return a final text report in this turn. If evidence is missing, "
+      "identify the missing file and the conclusions you cannot verify in the report.\n\n" + prompt)
   agy_job = {**value, "prompt": prompt}
   result = agy_worker.run_agy(agy_job, value["role"], value["provider"], before_spawn=before_spawn)
   cli_sid = result.get("cli_session")
@@ -754,6 +770,13 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     "cli_session": cli_sid,
     "thread_id": cli_sid or value.get("thread_id"),
   }
+  if not outcome["result"].strip():
+    denials = result.get("permission_denials") or []
+    actions = list(dict.fromkeys(str(d.get("action") or d.get("tool"))[:120] for d in denials
+      if isinstance(d, dict) and (d.get("action") or d.get("tool"))))
+    detail = " Denied actions: " + ", ".join(actions[:8]) + "." if actions else ""
+    outcome.update(status="failed", error="AGY returned no final text." + detail +
+      " Check the brief and workspace scope before another model call.")
   if result.get("native_usage"):
     outcome["agy_usage"] = result["native_usage"]
   if result.get("permission_denials"):
@@ -798,7 +821,9 @@ def main(job_id: str) -> None:
     else:
       outcome = claude_worker(value, prompt)
   except InterruptedError as exc:
-    outcome = {"status": "cancelled" if st.job(job_id).get("cancel_requested") else "failed", "error": str(exc)}
+    current = st.job(job_id)
+    cancelled = current.get("cancel_requested") or current.get("runtime_stop_reason") == "cancelled"
+    outcome = {"status": "cancelled" if cancelled else "failed", "error": str(exc)}
   except TimeoutError as exc:
     current_runtime = st.job(job_id)
     seconds = current_runtime.get("timeout_seconds")

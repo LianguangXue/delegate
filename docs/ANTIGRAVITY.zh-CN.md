@@ -29,3 +29,5 @@ delegate-agent ask agy "就下面的已知事实提出独立方案" --blind --mo
 写任务可显式选择 `agy-builder`，从 Hydrogen Medium、隔离 worktree 和最小写入范围开始。仓库测试、回放、合并前风险复核继续按任务能力选 Codex 或原配置中的后端。有价值的评审发现应记录为报告 `accepted`，再单独写 `subject_verdict`。
 
 状态保留原生 AGY 用量。输入与缓存重叠口径不明确时，常规用量及 AM 覆盖率保留未知。用 AM「最近 7 天」对照已验收工作项数、非缓存用量和耗时，按相近风险和任务类型比较。
+
+Carbon Medium 对应 `gemini-4-carbon-medium` 和 `effort=medium`。CLI 省略 effort 时会采用该变体的档位。只读评审的 `cwd` 应覆盖需要读取的文件，并在 `required_files` 中列出必读材料。简报引用其他目录中的文件时，可把获准分享的关键摘录直接放进简报，或选择能覆盖所需文件的项目目录。若 AGY 返回空正文，Delegate 会将任务标记为失败，保留会话 ID、可用的用量和被拒操作，便于主会话判断是否值得再派。

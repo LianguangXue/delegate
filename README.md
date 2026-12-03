@@ -2,7 +2,15 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.30.0. Activation is configurable; new installations default off.
+Version 0.33.0. Activation is configurable; new installations default off.
+
+To consult an existing parent session, use AM 0.7.0+ and `delegate_exchange`. Discover evidence and opted-in peers in the same AM store, then address one session if its context is needed. [Cross-harness consultation](docs/CONSULTATION.zh-CN.md)
+
+Automatic routing defaults to `routing.objective="parent-work"`. Delegate estimates the parent effort to execute inline or to brief, coordinate and verify a worker. For comparable parent effort it considers total work and quota headroom. Inspect the objective in `delegate_control status` and the basis in the dispatch receipt. [Parent-work objective and controls](docs/ORCHESTRATION.zh-CN.md#主-agent-工作量优先)
+
+For bounded read-only reviews, Delegate can select the provider and effort, return compact status updates, and deliver a worker-written summary with its full evidence artifact. [Quota-aware workflow](docs/ORCHESTRATION.zh-CN.md#低风险评审与额度观测)
+
+Choose one `request_id` for each submission and keep it if the response is lost. For example, `delegate-agent ask auto "Review the migration plan" --operation read --work-item migration --request-id migration-review-1`. Follow the receipt’s `next_call` to inspect or collect the worker. [Dispatch and retry examples](docs/ORCHESTRATION.zh-CN.md#派单与重试)
 
 Antigravity can run as a Delegate subagent through the official `agy -p` interface. See [AGY setup and trial routing](docs/ANTIGRAVITY.zh-CN.md).
 
@@ -366,3 +374,7 @@ stdin `{ "session_id": "...", "job_id": "...", "background": true }` through a h
 facility. The waiter returns a completion notice, not a collected report. A host-native completion notification is only available if that host supports
 it. Closed or unsupported idle hosts are not promised an automatic wake. Results,
 conversation resume, archival, commits and am handoffs remain durable and inspectable.
+
+## Maintainer workflow
+
+For owner-requested maintenance, the coordinating agent commits each completed, validated change set and pushes the working branch to the project's GitHub remote. Before reporting completion, compare the remote branch's commit ID with the local commit ID. Follow any task-specific branch, pull-request, or local-only instructions.

@@ -4,7 +4,33 @@ import ast
 import re
 
 
+REPORT_VERDICTS = ("accepted", "needs-work", "blocked")
 SUBJECT_VERDICTS = ("passed", "needs-work", "blocked")
+
+
+class JobActionError(ValueError):
+  """A recoverable tool error tied to a known job and the field that needs correction."""
+
+  def __init__(self, message: str, field: str, session_id: str, job_id: str, **guidance: Any) -> None:
+    super().__init__(message)
+    self.details = {"error": message, "field": field, "session_id": session_id, "job_id": job_id, **guidance}
+
+
+class VerificationError(JobActionError):
+  """Explain a rejected verification on the existing job across CLI and MCP transports."""
+
+  def __init__(self, job: dict[str, Any], field: str, reason: str, *, action: str = "verify") -> None:
+    super().__init__(f"Cannot verify job {job['id']}: {reason}", field, job["session_id"], job["id"])
+    args = {"session_id": job["session_id"], "job_id": job["id"], "action": action}
+    if action == "verify":
+      args.update(verdict="needs-work" if job["status"] == "completed" else "blocked",
+                  evidence="<observed evidence for your verdict>")
+      if field.startswith("subject_"):
+        self.details["allowed_subject_verdicts"] = list(SUBJECT_VERDICTS)
+      self.details.update(allowed_verdicts=list(REPORT_VERDICTS),
+                          example_call={"name": "delegate_job", "arguments": args})
+    else:
+      self.details["next_call"] = {"name": "delegate_job", "arguments": args}
 
 
 def reviewer_role(job: dict[str, Any]) -> bool:

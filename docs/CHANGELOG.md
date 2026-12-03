@@ -3,6 +3,41 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.33.0
+
+- Consult explicitly offered parent sessions through AM 0.7.0. Directory searches return scoped evidence and logical recipient addresses. Question and reply notices share one durable claim across hooks, native safe points and background waiters.
+
+## delegate 0.32.0
+
+- Default automatic routing prioritizes estimated parent execution, handoff and verification work, then total work and quota. Matched host interaction samples inform comparisons when available; explicit quota strategies and pins remain in force.
+- Substantial independent specialist work can be delegated from the same type of parent host. Small diffs with declared validation needs can enter the planner. Status, route receipts and matched-case reports expose the objective.
+
+## delegate 0.31.2
+
+- Remove redundant tool descriptions so native and Claude tool catalogs both fit the existing 24 KB schema budget.
+
+## delegate 0.31.1
+
+- Background completion coordinates request the default evidence delivery; running result checks use compact status and explicit pages retain partial text.
+
+## delegate 0.31.0
+
+- Default job receipts are compact. Running status supports a change cursor, and completion guidance distinguishes a requested notification from a registered waiter.
+- Workers can return a bounded executive summary and a full Markdown appendix. Default delivery keeps the full report available with a verified digest. Explicit pages, traces and custom report formats remain supported.
+- A finite 15–59 minute job is eligible for a parent warning at 20% remaining. A Codex worker may use one explicit, progress- and usage-gated extension.
+- Bounded read-only reviews support an omitted target and compare eligible routes, including measured subscription headroom. Task reports count observed parent job calls and UTF-8 payload bytes.
+
+## delegate 0.30.2
+
+- CLI and MCP accept a session-scoped dispatch `request_id`. Replaying the same request returns its job, including after completion or a lost reply. Changing the work under the same ID reports a conflict.
+- Foreground CLI dispatch prints job coordinates before waiting. Receipts return a ready-to-use `next_call`. Unkeyed dispatches point to outstanding work or a pending review. Explicitly keyed, blind read-only opinions may run in parallel within the same work item and its existing budgets.
+- Verification exposes allowed report verdicts in the tool schema and identifies the job, rejected field and recovery call.
+
+## delegate 0.30.1
+
+- AGY model variants advertise their fixed effort to routing and launch validation.
+- An empty AGY final answer fails the job with its conversation ID, available usage and denied actions. Read-only reviews are instructed to report gaps from out-of-workspace references.
+
 ## delegate 0.30.0
 
 - Finite jobs with at least one hour of execution budget can notify the owning parent once in the last 15 minutes. The advisory includes the deadline, last observed progress and checkpoint metadata. Background waiters can re-arm for the completion event.

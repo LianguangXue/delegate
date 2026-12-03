@@ -128,6 +128,13 @@ class AgyWorkerTests(unittest.TestCase):
     )
     self.assertEqual(first["default_model"], "gemini-4-neon-high")
     self.assertEqual(first["efforts"], ["low", "medium", "high", "xhigh", "max"])
+    self.assertEqual([row["effort"]["supported_levels"] for row in first["model_details"]],
+                     [["high"], ["medium"], ["low"]])
+    import service
+    with patch.object(service, "catalog", return_value=first):
+      service.choose({}, provider, "antigravity", "gemini-4-carbon-medium", "medium")
+      with self.assertRaisesRegex(ValueError, "does not support this effort: medium"):
+        service.choose({}, provider, "antigravity", "gemini-4-carbon-medium", "high")
     self.assertEqual(first["source"], "agy models")
     self.assertEqual(first["model_details"][0]["label"], "Gemini 4 Neon (High)")
     self.assertEqual(int(counter_file.read_text()), 1)
@@ -174,6 +181,40 @@ class AgyWorkerTests(unittest.TestCase):
     import service
     with self.assertRaisesRegex(ValueError, "No eligible models confirmed"):
       service.choose(cfg["agents"]["agy-advisor"], config, "antigravity", "gemini-4-carbon-medium", "medium")
+
+  def test_carbon_variant_and_direct_cli_default(self) -> None:
+    model = "gemini-4-carbon-medium"
+    provider = {"kind": "antigravity"}
+    role = {"provider": "agy", "workspace": "read-only", "default_model": model}
+    with patch("agy_worker.catalog", return_value={"default_model": model}):
+      self.assertEqual(cli._resolve_model_effort("r", {"agents": {"r": role}, "providers": {"agy": provider}},
+                       model, None, None, False, [], "review"), (model, "medium"))
+      self.assertEqual(cli._resolve_model_effort("r", {"agents": {"r": role}, "providers": {"agy": provider}},
+                       None, "high", None, False, [], "review"), ("auto", "high"))
+    with self.assertRaisesRegex(ValueError, "requires effort=medium"), patch("subprocess.Popen") as spawn:
+      agy_worker.run_agy({"task": "review", "model": model, "effort": "high"}, role, provider)
+    spawn.assert_not_called()
+
+  def test_native_empty_responses_keep_accounting_and_denial(self) -> None:
+    usage = {"input_tokens": 10, "cache_read_tokens": 3, "output_tokens": 2}
+    envelope = {"status": "SUCCESS", "response": "", "usage": usage, "conversation_id": "carbon-test",
+                "denied_actions": [{"action": "read_file", "display_name": "Read File"}]}
+    job = {"id": "jcarbon", "provider": {"kind": "antigravity"}, "cwd": str(self.root),
+           "role": {"workspace": "read-only"}, "permissions": "read-only"}
+    with patch("storage.update_job"), patch("agy_worker.run_agy",
+         return_value=agy_worker.parse_output(json.dumps(envelope), {})) as run:
+      receipt = worker.antigravity_worker(job, "Review this brief")
+    self.assertIn("Do not open those references", run.call_args.args[0]["prompt"])
+    self.assertEqual(receipt["status"], "failed")
+    self.assertIn("read_file", receipt["error"])
+    self.assertEqual(receipt["agy_usage"], usage)
+    self.assertEqual(receipt["thread_id"], "carbon-test")
+    self.assertEqual(receipt["permission_denials"], [{"action": "read_file"}])
+    for empty in (" ", {}, {"metadata": 1}):
+      self.assertEqual(agy_worker.parse_output(json.dumps({**envelope, "result": empty, "response": "answer"}),
+                                               {})["result"], "answer")
+    with self.assertRaisesRegex(RuntimeError, "unreadable JSON"):
+      agy_worker.parse_output('{"status":"SUCCESS","response":"', {})
 
   def test_native_cache_split_uses_only_unambiguous_counters(self) -> None:
     usage = {"input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 60, "total_tokens": 105}
@@ -267,7 +308,7 @@ class AgyWorkerTests(unittest.TestCase):
         {
           "task": "Run shell check",
           "cwd": str(self.root),
-          "model": "gemini-4-neon-high",
+          "model": "gemini-4-neon-xhigh",
           "effort": "xhigh",
           "permissions": "workspace-shell",
           "writable_roots": [str(shared_dir)],
@@ -284,7 +325,7 @@ class AgyWorkerTests(unittest.TestCase):
       {
         "task": "Full host task",
         "cwd": str(self.root),
-        "model": "gemini-4-neon-high",
+        "model": "gemini-pro-orchestrator",
         "effort": "max",
         "permissions": "full-access",
       },

@@ -114,6 +114,17 @@ def _resolve_binary(command: str, env: dict[str, str] | None = None) -> str:
   return raw
 
 
+def pinned_effort(model: str) -> str | None:
+  """Native Gemini variant IDs encode a fixed effort in their final component."""
+  suffix = model.rsplit("-", 1)[-1]
+  return suffix if model.startswith("gemini-") and suffix in DEFAULT_EFFORTS else None
+
+
+def _model_efforts(model: str, levels: list[str]) -> list[str]:
+  fixed = pinned_effort(model)
+  return [level for level in levels if not fixed or level == fixed]
+
+
 def parse_models_output(raw: str, efforts: list[str] | None = None) -> list[dict[str, Any]]:
   """Parse ``agy models`` stdout (including spinner frames or JSON) into model metadata rows.
 
@@ -143,7 +154,7 @@ def parse_models_output(raw: str, efforts: list[str] | None = None) -> list[dict
             clean_id = mid.strip()
             seen_json.add(clean_id)
             label = entry.get("label") or entry.get("name") or clean_id if isinstance(entry, dict) else clean_id
-            rows.append({"id": clean_id, "label": str(label), "effort": {"supported_levels": list(levels)}})
+            rows.append({"id": clean_id, "label": str(label), "effort": {"supported_levels": _model_efforts(clean_id, levels)}})
         if rows:
           return rows
     except ValueError:
@@ -172,7 +183,7 @@ def parse_models_output(raw: str, efforts: list[str] | None = None) -> list[dict
         model_id, label = slug_col.group(1), slug_col.group(2).strip()
     if model_id and model_id not in seen:
       seen.add(model_id)
-      details.append({"id": model_id, "label": label or model_id, "effort": {"supported_levels": list(levels)}})
+      details.append({"id": model_id, "label": label or model_id, "effort": {"supported_levels": _model_efforts(model_id, levels)}})
   return details
 
 
@@ -181,6 +192,7 @@ def _cache_identity(provider: dict[str, Any], efforts: list[str]) -> tuple[str, 
   state_root = str(st.root())
   payload = json.dumps(
     {
+      "schema": 2,
       "command": provider.get("command") or "agy",
       "models": provider.get("models") or [],
       "efforts": efforts,
@@ -257,6 +269,7 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
       else "fallback defaults; agy models unavailable"
     )
 
+  models_list = [m for m in models_list if _model_efforts(m, efforts)]
   configured_default = provider.get("default_model")
   default_model: str | None
   if isinstance(configured_default, str) and configured_default.strip():
@@ -268,7 +281,7 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
 
   launch_available = bool(discovered and models_list)
   model_details = [
-    {"id": mid, "label": label_map.get(mid, mid), "effort": {"supported_levels": list(efforts)}}
+    {"id": mid, "label": label_map.get(mid, mid), "effort": {"supported_levels": _model_efforts(mid, efforts)}}
     for mid in models_list
   ]
   value: dict[str, Any] = {
@@ -401,6 +414,9 @@ def build_command(
     argv.extend(["--model", model.strip()])
   effort = job.get("effort")
   if isinstance(effort, str) and effort.strip() and effort.strip() != "auto":
+    fixed = pinned_effort(model.strip()) if isinstance(model, str) else None
+    if fixed and effort.strip() != fixed:
+      raise ValueError(f"AGY model {model} requires effort={fixed}; received {effort}")
     argv.extend(["--effort", effort.strip()])
   resume_id = _extract_cli_session(job)
   if resume_id:
@@ -537,12 +553,14 @@ def parse_output(
         or reason in ("print_timeout", "error", "interrupted")):
       err = safe.get("error") or safe.get("error_message") or reason or status or "unknown Antigravity error"
       raise RuntimeError("Antigravity worker error: " + str(err)[:4000])
-    text_val: Any = ""
+    result_str = ""
     for field in ("result", "response", "output", "text"):
-      if field in safe and safe[field] is not None:
-        text_val = safe[field]
+      val = safe.get(field)
+      if isinstance(val, str) and val.strip():
+        result_str = val
         break
-    result_str = text_val if isinstance(text_val, str) else json.dumps(text_val, ensure_ascii=False)
+      if not result_str and isinstance(val, (dict, list)) and val:
+        result_str = json.dumps(val, ensure_ascii=False)
     usage = _normalize_usage(safe.get("usage"))
     # Native examples show both input conventions. Preserve the original
     # counters, but only publish a split when cache is zero or cannot be
@@ -566,6 +584,10 @@ def parse_output(
     if not isinstance(raw_denials, list):
       raw_denials = safe.get("permissionDenials")
     denials = list(raw_denials) if isinstance(raw_denials, list) else []
+    native_denials = safe.get("denied_actions")
+    if isinstance(native_denials, list):
+      denials.extend({"action": a["action"][:120]} for a in native_denials
+                    if isinstance(a, dict) and isinstance(a.get("action"), str))
     return {
       "result": result_str,
       "usage": usage,
@@ -575,7 +597,10 @@ def parse_output(
       "permission_denials": denials,
     }
 
-  redacted_text = _redact_text(_clean_text_fallback(raw_stdout), env, secret_values)
+  plain_text = _clean_text_fallback(raw_stdout)
+  if re.match(r'\s*\{\s*"(?:status|conversation_id|response|result|is_error)"\s*:', plain_text):
+    raise RuntimeError("Antigravity returned an unreadable JSON result")
+  redacted_text = _redact_text(plain_text, env, secret_values)
   return {
     "result": redacted_text,
     "usage": {},

@@ -118,12 +118,98 @@ def trace_receipt(job: dict[str, Any]) -> dict[str, Any]:
           "trace_message_count": job.get("trace_message_count", 0), "trace_available": available}
 
 
+def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
+  """Project a public status/admission to actionable fields. The cursor ignores heartbeat/timer noise."""
+  keys = ("id", "job_id", "task_id", "session_id", "request_id", "dispatch_state", "work_item", "status", "agent",
+          "provider_name", "model", "effort", "workflow", "route_origin", "review", "subject_verdict",
+          "background", "completion_mode", "next_call", "review_followup", "job_runtime_version", "server_runtime_version")
+  head = {k: value[k] for k in keys if value.get(k) is not None}
+  for field in ("error", "recovery_advice", "permission_denials", "parent_deadline_warning", "auto_extension", "runtime_stop_detail"):
+    if value.get(field):
+      head[field] = value[field]
+  if head.get("error"):
+    head["error"] = str(head["error"])[:1000]
+  route = value.get("selection") or {}
+  if route:
+    head["selection"] = {k: route[k] for k in ("providers_compared", "funding", "pilot", "remaining_percent",
+      "objective", "expected_parent_tokens", "expected_parent_calls", "parent_estimate_source",
+      "reason", "alternative", "requested") if k in route}
+  runtime = value.get("runtime") or {}
+  if runtime.get("phase"):
+    head["phase"] = runtime["phase"]
+  if runtime.get("warnings"):
+    head["warnings"] = runtime["warnings"]
+  progress = value.get("progress_checkpoint") or value.get("computation_progress") or {}
+  if progress:
+    head["progress"] = {k: progress[k] for k in ("completed", "total", "status", "progress_file") if k in progress}
+  if artifact := value.get("last_wait_artifact"):
+    head["checkpoint"] = {k: artifact[k] for k in ("saved_path", "bytes", "sha256") if k in artifact}
+  if observation := value.get("shutdown_observation"):
+    head["shutdown_observation"] = {k: observation[k] for k in ("live_child_count", "workload_or_unknown_count",
+      "active_commands", "cleanup") if observation.get(k)}
+  notice = value.get("completion") or {}
+  if notice and value["status"] in ACTIVE - {"orphaned"}:
+    head["completion"] = {k: notice[k] for k in ("mode", "watcher_active", "stop_may_defer") if k in notice}
+    if notice.get("watcher_active"):
+      head.update(next_action="await_notification" if notice.get("stop_may_defer") else "waiter_running", next_call=None)
+    else:
+      head["next_action"] = "arm_background_wait"
+      head["completion"].update({k: notice[k] for k in ("wait_command", "wait_stdin") if k in notice})
+  elif value["status"] in ACTIVE - {"orphaned"}:
+    head.update(next_action="notification_optional", completion={"mode": "manual", "watcher_active": False,
+      "watch_call": {"name": "delegate_job", "arguments": {
+        "action": "watch", "job_id": value["id"], "session_id": value["session_id"]}}})
+  # A warning appears once; the seconds remaining subsequently change on every read.
+  warning = head.get("parent_deadline_warning") or {}
+  state = [head.get(k) for k in ("status", "phase", "review", "subject_verdict", "progress", "checkpoint",
+                                 "next_action", "completion", "warnings", "error", "auto_extension")]
+  cursor = fingerprint(serialize([value["session_id"], value["id"], *state, warning.get("deadline_at"), runtime.get("timeout_seconds")]))[:20]
+  if since and cursor == since and value["status"] in ACTIVE - {"orphaned"}:
+    head = {k: head[k] for k in ("id", "session_id", "status", "next_action", "completion") if k in head}
+    head["unchanged"] = True
+  head["status_cursor"] = cursor
+  return head
+
+
+def report_brief(text: str) -> str | None:
+  """Recognize the worker's complete, bounded executive summary preceding a Markdown appendix."""
+  lines = text.strip().splitlines()
+  if not lines or lines[0].strip() != "## Delegate summary":
+    return None
+  brief = []
+  for line in lines[1:]:
+    if line.strip() == "## Details":
+      break
+    if line.lstrip().startswith(("```", "~~~")):
+      return None  # Treat examples and ambiguous Markdown as a full report.
+    brief.append(line)
+  body = "\n".join(brief).strip()
+  if not body or len(body) > 1800:
+    return None
+  return body
+
+
 def report_preview(job: dict[str, Any]) -> dict[str, Any]:
-  """Return a bounded extract of the canonical report without changing its collection proof."""
+  """Return the worker-written summary, with a labelled excerpt for historical/free-form reports."""
   text = job.get("result") or ""
-  preview = text[:1200]
-  return {**receipt(job), "result_view": "summary", "summary_text": preview,
-          "summary_truncated": len(preview) < len(text)}
+  brief = report_brief(text)
+  return {**receipt(job), "result_view": "summary", "summary_text": brief or text[:1200],
+          "summary_source": "worker" if brief else "excerpt", "summary_truncated": not brief and len(text) > 1200}
+
+
+def deliver_brief(job: dict[str, Any], brief: str) -> dict[str, Any]:
+  """Deliver the exact full report via a private artifact and the worker's summary in-band."""
+  try:
+    digest = fingerprint(job["result"])
+    if len(job["result"]) <= 1850 and "## Details" not in job["result"]:
+      value = {k: job[k] for k in ("id", "session_id", "status", "review", "result") if k in job}
+      return page(job, value, 0, digest, DEFAULT_LIMIT)
+    artifact_receipt = artifact(job["session_id"], job["id"], expected_sha=digest, managed=True)
+  except (OSError, ValueError):
+    # The caller can still retrieve every character through the ordinary paging protocol.
+    return {**report_preview(st.job(job["id"])), "delivery_note": "Full artifact unavailable; use next_result_call for the report."}
+  return {**artifact_receipt, "summary_text": brief, "summary_source": "worker", "result_view": "summary",
+          "job_id": job["id"], "reread_result_call": next_call(job, expected=artifact_receipt["result_sha256"])}
 
 
 def next_call(job: dict[str, Any], offset: int = 0, expected: str = "", limit: int = DEFAULT_LIMIT) -> dict[str, Any]:
@@ -223,7 +309,7 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
 
 def compact(value: dict[str, Any]) -> dict[str, Any]:
   """Keep identity/recovery metadata when a detailed record leaves no room for text."""
-  fields = {"id", "route_origin", "work_item", "review_round_number", "review_of", "session_id", "status", "agent", "provider_name", "model", "effort", "review", "subject_verdict",
+  fields = {"id", "job_id", "request_id", "dispatch_state", "action", "route_origin", "work_item", "review_round_number", "review_of", "session_id", "status", "agent", "provider_name", "model", "effort", "review", "subject_verdict",
             "record_path", "background", "await_completion", "completion_mode", "job_runtime_version", "server_runtime_version"}
   result = {}
   shortened = []
@@ -240,7 +326,10 @@ def compact(value: dict[str, Any]) -> dict[str, Any]:
       result[key] = item
     else:
       shortened.append(key)
-  omitted = sorted(set(value) - fields - {"result"})
+  followup = value.get("next_call")
+  if isinstance(followup, dict) and followup.get("name") == "delegate_job" and len(serialize(followup).encode()) <= 1024:
+    result["next_call"] = followup
+  omitted = sorted(set(value) - fields - set(result) - {"result"})
   result["metadata_omitted"] = [k[:64] for k in omitted[:64]]
   result["metadata_omitted_count"] = len(omitted)
   if shortened:
@@ -323,7 +412,7 @@ def page(job: dict[str, Any], value: dict[str, Any], offset: int, limit: int, ex
   return result
 
 
-def export(session_id: str, job_id: str, destination: str, force: bool = False) -> dict[str, Any]:
+def export(session_id: str, job_id: str, destination: str, force: bool = False, *, expected_sha: str = "") -> dict[str, Any]:
   """Publish the exact full report as a parent-requested artifact before marking delivery."""
   from lifecycle import reconcile
   job = reconcile(job_id)
@@ -333,6 +422,8 @@ def export(session_id: str, job_id: str, destination: str, force: bool = False) 
     raise ValueError("Job is still active; use the managed waiter before exporting its terminal report")
   text = job.get("result") or ""
   digest = fingerprint(text)
+  if expected_sha and digest != expected_sha:
+    raise ValueError("Report changed before export; retrieve the current result")
   target = Path(destination).expanduser().absolute()
   if target.is_symlink():
     raise ValueError("Refusing to overwrite a symlink report destination")
@@ -375,7 +466,7 @@ def export(session_id: str, job_id: str, destination: str, force: bool = False) 
     "note": "Full report exported, not accepted; read the artifact and verify evidence before acceptance"}
 
 
-def artifact(session_id: str, job_id: str) -> dict[str, Any]:
+def artifact(session_id: str, job_id: str, *, expected_sha: str = "", managed: bool = False) -> dict[str, Any]:
   """Export to a private immutable report artifact without granting arbitrary MCP writes."""
   job = st.job(job_id)
   if job["session_id"] != session_id:
@@ -383,8 +474,20 @@ def artifact(session_id: str, job_id: str) -> dict[str, Any]:
   directory = st.root() / "reports"
   if directory.is_symlink():
     raise ValueError("Report artifact directory must not be a symlink")
-  path = directory / (st.key(job_id) + "-" + fingerprint(job.get("result") or "") + ".md")
-  return export(session_id, job_id, str(path))
+  digest = expected_sha or fingerprint(job.get("result") or "")
+  prefix = "auto-" if managed else ""
+  path = directory / (prefix + st.key(job_id) + "-" + digest + ".md")
+  if managed:
+    # Record ownership before publication. GC only considers this reserved name and digest.
+    with st.locked():
+      current = st.job(job_id)
+      if current["session_id"] != session_id or fingerprint(current.get("result") or "") != digest:
+        raise ValueError("Report changed before export; retrieve the current result")
+      owned = current.setdefault("managed_report_digests", [])
+      if digest not in owned and not path.exists():
+        owned.append(digest)
+        st.write("job-" + st.key(job_id) + ".json", current)
+  return export(session_id, job_id, str(path), expected_sha=digest)
 
 
 def wire(value: Any) -> str:

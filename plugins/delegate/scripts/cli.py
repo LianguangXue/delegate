@@ -13,6 +13,7 @@ import sys
 import attempts as at
 import capabilities
 import completion
+import delivery
 import gc_store
 import hosts
 from lifecycle import ACTIVE, reconcile
@@ -485,8 +486,10 @@ def _resolve_model_effort(
     cat = agy_worker.catalog(provider)
     if not model or model == "auto":
       model = str(role.get("default_model") or cat.get("default_model") or agy_worker.DEFAULT_MODELS[0])
+      if effort and effort != "auto" and agy_worker.pinned_effort(model) not in (None, effort):
+        return "auto", effort
     if not effort or effort == "auto":
-      effort = "high" if role.get("workspace") == "read-only" else "medium"
+      effort = agy_worker.pinned_effort(model) or ("high" if role.get("workspace") == "read-only" else "medium")
     return model, effort
   if not model:
     if review_gate and provider.get("kind") == "codex":
@@ -520,8 +523,12 @@ def _run_ask(args: argparse.Namespace) -> int:
     if ((args.review_gate or args.review_of) and args.workflow == "auto")
     else ("dual-plan" if (args.blind and args.workflow == "auto") else args.workflow)
   )
+  if args.target is None:
+    service.qualify_implicit_route({"task": task_text, "task_profile": args.task_profile, "workflow": effective_wf,
+      "operation": args.operation or "read", "permissions": perms, "required_files": files, "progress_file": args.progress_file,
+      "acceptance": args.acceptance or "", "escalate": args.escalate, "review_of": args.review_of, "auto_extend": args.auto_extend})
   agent_name, adv_rec = resolve_ask_target(
-    args.target,
+    args.target or "auto",
     cfg,
     caller_host=caller,
     task=task_text,
@@ -556,7 +563,7 @@ def _run_ask(args: argparse.Namespace) -> int:
   operation = args.operation or ("write" if is_write else "read")
   if args.operation and (not automatic or perms != "auto") and (operation == "write") != is_write:
     raise ValueError("--operation conflicts with the selected role or --permissions")
-  acceptance = (
+  acceptance = args.acceptance or (
     "Return a 2-tier BLOCKING vs ADVISORY review with file:line evidence."
     if gate
     else "Complete the requested task and report concrete evidence concisely."
@@ -593,6 +600,12 @@ def _run_ask(args: argparse.Namespace) -> int:
     call_kwargs["escalate"] = True
   if args.review_of is not None:
     call_kwargs["review_of"] = args.review_of
+  if args.timeout_seconds is not None:
+    call_kwargs["timeout_seconds"] = args.timeout_seconds
+  if args.auto_extend is not None:
+    call_kwargs["auto_extend"] = args.auto_extend
+  if args.request_id is not None:
+    call_kwargs["request_id"] = args.request_id
   if args.work_item is not None:
     call_kwargs["work_item"] = args.work_item
   if args.progress_file is not None:
@@ -610,17 +623,18 @@ def _run_ask(args: argparse.Namespace) -> int:
       print(result_delivery.serialize(receipt))
     return 0
 
-  route = (receipt.get("selection") or {}).get("reason")
-  if route or receipt.get("route_origin"):
-    print("route: " + (route or receipt["route_origin"]), file=sys.stderr)
+  public = result_delivery.job_head(receipt) if receipt.get("session_id") else receipt
   job_id = str(receipt["id"])
   res_agent = str(receipt.get("agent") or agent_name)
   res_model = str(receipt.get("model") or model)
   res_effort = str(receipt.get("effort") or effort)
+  coordinates = {k: public[k] for k in ("status", "agent", "model", "effort", "route_origin", "selection",
+    "dispatch_state", "request_id", "next_action", "next_call", "completion") if k in public}
+  coordinates.update(session_id=sid, job_id=job_id)
+  initial = result_delivery.serialize(coordinates)
+  print(initial, file=sys.stdout if args.background else sys.stderr, flush=True)
+  delivery.record_reply(job_id, len(initial.encode()), False)
   if args.background:
-    status_str = str(receipt.get("status") or "queued")
-    print(f"[{res_agent} {res_model}/{res_effort} {job_id} status={status_str}]")
-    print(f"session_id={sid} | collect: delegate-agent result {job_id} --session-id {sid} --host {caller} --all")
     return 0
 
   job = reconcile(job_id)
@@ -632,12 +646,22 @@ def _run_ask(args: argparse.Namespace) -> int:
     raise RuntimeError(f"[{res_agent} {res_model}/{res_effort} {job_id}] {job['status']}: {err}")
 
   text = str(job.get("result") or "")
+  brief = result_delivery.report_brief(text)
+  if brief and (len(text) > 1850 or "## Details" in text):
+    delivered = result_delivery.deliver_brief(job, brief)
+    shown = delivered.get("summary_text", delivered.get("result", brief))
+    print(shown)
+    info = result_delivery.serialize({k: delivered[k] for k in (
+      "id", "session_id", "result_file", "result_sha256", "result_delivery_complete", "next_result_call") if k in delivered})
+    print(info, flush=True)
+    delivery.record_reply(job_id, len((shown + "\n" + info).encode()), delivered["result_delivery_complete"], calls=0)
+    return 0
   header = f"[{job.get('agent', res_agent)} {job.get('model', res_model)}/{job.get('effort', res_effort)} {job_id}]"
   sys.stdout.write(header + "\n" + text)
   if text and not text.endswith("\n"):
     sys.stdout.write("\n")
   sys.stdout.flush()
-  result_delivery.acknowledge(
+  complete = result_delivery.acknowledge(
     job,
     result_delivery.fingerprint(text),
     0,
@@ -645,6 +669,7 @@ def _run_ask(args: argparse.Namespace) -> int:
     len(text),
     source="CLI ask stdout delivery",
   )
+  delivery.record_reply(job_id, len((header + "\n" + text).encode()), complete, calls=0)
   return 0
 
 
@@ -713,7 +738,7 @@ def parser() -> argparse.ArgumentParser:
     "ask",
     help="One-line cross-host dispatch returning only compact header + clean worker output",
   )
-  ask.add_argument("target", help="Target shorthand (codex, codex-review, agy, gemini, deepseek, claude, auto)")
+  ask.add_argument("target", nargs="?", help="Optional for bounded low-risk text reviews. Target shorthand (codex, codex-review, agy, gemini, deepseek, claude, auto)")
   ask.add_argument("task", help="Task prompt for the delegated worker ('-' reads stdin)")
   ask.add_argument("--host", choices=ALL_HOST_CHOICES, default="auto", help="Caller host (default: auto)")
   ask.add_argument("--session-id", default=None, help="Optional explicit delegate session ID")
@@ -726,6 +751,10 @@ def parser() -> argparse.ArgumentParser:
   ask.add_argument("--escalate", action="store_true", help="Authorize policy-eligible model escalation")
   ask.add_argument("--workflow", default="auto", help="Advisory workflow tag")
   ask.add_argument("--blind", action="store_true", help="Enforce blind independent second-opinion contract")
+  ask.add_argument("--acceptance", help="Evidence required from this worker")
+  ask.add_argument("--timeout-seconds", type=int, help="Total job time under configured limits")
+  ask.add_argument("--auto-extend", type=json.loads, metavar="JSON", help="One-time Codex grant with seconds and max_observed_tokens")
+  ask.add_argument("--request-id", help="Stable ID for one submission; repeat it to recover the same job")
   ask.add_argument("--work-item", help="Stable work item shared by revisions")
   ask.add_argument("--review-of", help="Review a revised subject under the original job's work item")
   ask.add_argument("--review-gate", action="store_true", help="Enforce 2-tier BLOCKING vs ADVISORY review gate")
@@ -770,10 +799,10 @@ def parser() -> argparse.ArgumentParser:
       group.add_argument("--all", action="store_true", help="Explicit full text on stdout; host limits may apply")
       sub.add_argument("--force", action="store_true", help="Explicitly replace an existing export file")
     if name == "verify":
-      sub.add_argument("--verdict", choices=["accepted", "needs-work", "blocked"], required=True,
+      sub.add_argument("--verdict", metavar="{" + ",".join(at.REPORT_VERDICTS) + "}", required=True,
         help="Acceptance of the worker deliverable")
       sub.add_argument("--subject-evidence", default="", help="Evidence specific to the reviewed subject")
-      sub.add_argument("--subject-verdict", choices=at.SUBJECT_VERDICTS, help="Outcome for the reviewed subject")
+      sub.add_argument("--subject-verdict", metavar="{" + ",".join(at.SUBJECT_VERDICTS) + "}", help="Outcome for the reviewed subject")
       group = sub.add_mutually_exclusive_group(required=True)
       group.add_argument("--evidence")
       group.add_argument("--evidence-file")
@@ -889,6 +918,7 @@ def main(
             job, result_delivery.fingerprint(text), 0, len(text), len(text), source="CLI explicit full stdout delivery"
           ):
             raise ValueError("A full snapshot was printed, but the current result changed; fetch its new version")
+          delivery.record_reply(args.job_id, len(text.encode()), True)
           return 0
         result = result_delivery.export(args.session_id, args.job_id, args.output, args.force)
       else:
@@ -904,8 +934,16 @@ def main(
     else:
       root.print_help()
       return 0
-    print(result_delivery.serialize(result))
+    rendered = result_delivery.serialize(result)
+    print(rendered)
+    if args.command == "call":
+      delivery.record_tool_reply(value["name"], result, rendered)
+    elif args.command in {"status", "result", "verify"}:
+      delivery.record_tool_reply("delegate_job", result, rendered)
     return 0
+  except at.JobActionError as exc:
+    print(result_delivery.serialize({**exc.details, "cli_version": runtime_image.VERSION}), file=sys.stderr)
+    return 2
   except Exception as exc:
     print(
       json.dumps(

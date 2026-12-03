@@ -1,8 +1,54 @@
 """Recoverable multi-file dispatch registration; caller holds the store lock."""
+from contextlib import contextmanager
+from typing import Any, Iterator
+import fcntl
+import hashlib
+import json
 from pathlib import Path
-from typing import Any
 import time
+import attempts as at
 import storage as st
+
+
+@contextmanager
+def submission(session_id: str) -> Iterator[None]:
+  """Serialize keyed admission per parent, releasing before waiting for the worker."""
+  digest = hashlib.sha256(st.key(session_id).encode()).hexdigest()
+  with st.lock_path("submit-" + digest).open("a") as stream:
+    fcntl.flock(stream, fcntl.LOCK_EX)
+    yield
+
+
+def fingerprint(arguments: dict[str, Any]) -> str:
+  """Identify the submitted work and authorizations before auto-routing chooses a backend."""
+  contract = {k: v for k, v in arguments.items() if k not in {
+    "request_id", "session_id", "notify", "await_completion", "rationale",
+  }}
+  if contract.get("auto_extend") is None:
+    contract.pop("auto_extend", None)  # Preserve signatures from before optional grants existed.
+  contract["cwd"] = str(Path(contract["cwd"]).resolve())
+  return hashlib.sha256(json.dumps(contract, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def previous_submission(session_id: str, request_id: str, signature: str) -> dict[str, Any] | None:
+  """Recover committed work, including a partially published registration, without relaunching."""
+  with st.locked():
+    recover_locked()
+    jid = st.session(session_id).get("dispatch_requests", {}).get(request_id)
+    if jid is None:
+      return None
+    job = st.read("job-" + st.key(jid) + ".json")
+    if job is None:
+      raise ValueError(f"request_id={request_id} was registered as {jid}; its record is no longer available")
+    if job["session_id"] != session_id or job.get("request_id") != request_id:
+      raise ValueError("Dispatch request index does not match the recorded job")
+    if job.get("request_signature") != signature:
+      raise at.JobActionError(
+        f"request_id={request_id} already identifies job {jid} with different dispatch arguments. "
+        "Inspect the original job; use a new request_id for new work.", "request_id", session_id, jid,
+        next_call={"name": "delegate_job", "arguments": {"action": "status", "session_id": session_id, "job_id": jid}},
+      )
+    return job
 
 
 def finish_locked(journal: dict[str, Any]) -> None:
@@ -13,6 +59,12 @@ def finish_locked(journal: dict[str, Any]) -> None:
     st.write("job-" + jid + ".json", job)
   state = st.session(job["session_id"])
   changed = False
+  if request_id := job.get("request_id"):
+    requests = state.setdefault("dispatch_requests", {})
+    if request_id in requests and requests[request_id] != jid:
+      raise ValueError("Conflicting request_id registration; preserve journal for inspection")
+    requests[request_id] = jid
+    changed = True
   if jid not in state["jobs"]:
     state["jobs"].append(jid)
     changed = True

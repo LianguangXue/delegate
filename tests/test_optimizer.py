@@ -115,6 +115,8 @@ class MeterTests(unittest.TestCase):
       self.collect("UserPromptSubmit")
     comparison = ac.compare("frozen-case")
     self.assertEqual(comparison["total_token_reduction_percent"], -40)
+    self.assertEqual(comparison["primary_metric"], "median_parent_tokens")
+    self.assertEqual(comparison["parent_token_reduction_percent"], -40)
     self.assertIsNone(ac.compare("missing-case")["total_token_reduction_percent"])
 
   def test_hook_never_creates_task_in_off_mode(self) -> None:

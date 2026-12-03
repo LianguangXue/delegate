@@ -283,6 +283,7 @@ def report(task: dict[str, Any]) -> dict[str, Any]:
     else:
       groups.setdefault(job["provider_name"] + ":" + job["model"], []).append(usage)
     children.append({"id": job_id, "status": job["status"], "review": job.get("review"),
+                     "routing_objective": (job.get("selection") or {}).get("objective"),
                      "subject_verdict": job.get("subject_verdict"), "subject_evidence": str(job.get("subject_evidence") or "")[:1000],
                      "work_item": job.get("work_item", "main"), "model": job["model"], "effort": job["effort"],
                      "complexity": job.get("complexity", task["complexity"]),
@@ -343,16 +344,18 @@ def calibrate_locked(task: dict[str, Any]) -> None:
     accepted = model_attempted and job["status"] == "completed" and not job.get("error") and job.get("review") == "accepted"
     quality_known = model_attempted and (accepted or failed or (
       not ambiguous and job.get("review") in {"needs-work", "blocked"}))
+    communication = st.read("delivery-" + st.key(job_id) + ".json", {}).get("parent_communication", {})
     rows.append({"agent": job["agent"], "model": job["model"], "effort": job["effort"],
+                 "parent_calls": (communication.get("through_delivery") or {}).get("calls"),
                  "category": job.get("category", task["category"]), "complexity": job.get("complexity", task["complexity"]),
                  "tokens": totals([usage])["processed_tokens"] if usage else None,
                  "accepted": accepted, "quality_known": quality_known, "model_attempted": model_attempted,
                  "review_ambiguous": ambiguous})
   history = st.read("optimization-samples.json", {})
   model_attempts = sum(row["model_attempted"] for row in rows)
-  history[task["id"]] = {"category": task["category"], "complexity": task["complexity"], "rows": rows,
+  history[task["id"]] = {"parent_host": st.session(task["session_id"]).get("host_kind", "claude"), "category": task["category"], "complexity": task["complexity"], "rows": rows,
     "parent_share": result["parent"]["processed_tokens"] / model_attempts
-      if result["measurement_complete"] and model_attempts else None,
+      if result["measurement_complete"] and result["parent"] is not None and model_attempts else None,
     "main_models": sorted({r["model"] for r in task["requests"].values() if r["source"] == "parent"}),
     "measurement_complete": result["measurement_complete"],
     "total": result["total"]["processed_tokens"], "arm": task["arm"], "verdict": task["verdict"]}
@@ -473,7 +476,21 @@ def task_tool(session_id: str, action: str = "report", task_id: str = "", label:
           task["status"] = "closing"  # Stop hook includes the parent's final response.
     save(task)
     calibrate_locked(task)
-  return report(task)
+  result = report(task)
+  if action in {"report", "finish"}:
+    observed = {}
+    for jid in task["jobs"]:
+      counts = st.read("delivery-" + st.key(jid) + ".json", {}).get("parent_communication")
+      if counts:
+        observed[jid] = counts
+    result["current_optimization_objective"] = st.config()["routing"]["objective"]
+    result["parent_communication"] = {
+      "observed_jobs": len(observed), "total_jobs": len(task["jobs"]),
+      "calls": sum(row["calls"] for row in observed.values()),
+      "utf8_bytes": sum(row["utf8_bytes"] for row in observed.values()), "by_job": observed,
+      "scope": "Observed successful job-specific MCP/CLI payloads; bytes exclude transport framing. "
+               "Missing observations are unknown. through_delivery ends at first observed complete delivery."}
+  return result
 
 
 def compare(case_key: str, reference_task_id: str = "") -> dict[str, Any]:
@@ -499,12 +516,17 @@ def compare(case_key: str, reference_task_id: str = "") -> dict[str, Any]:
   summary = {name: {"n": len(rows), "task_ids": [r["id"] for r in rows],
     "median_processed_tokens": statistics.median(r["total"]["processed_tokens"] for r in rows) if rows else None,
     "median_uncached_plus_output_tokens": statistics.median(r["total"]["uncached_plus_output_tokens"] for r in rows) if rows else None,
-    "median_parent_tokens": statistics.median(r["parent"]["processed_tokens"] for r in rows) if rows else None}
+    "median_parent_tokens": statistics.median(r["parent"]["processed_tokens"] for r in rows) if rows and all(r["parent"] is not None for r in rows) else None}
     for name, rows in arms.items()}
   base, opt = summary["baseline"]["median_processed_tokens"], summary["optimized"]["median_processed_tokens"]
   fresh_base, fresh_opt = (summary[arm]["median_uncached_plus_output_tokens"] for arm in ("baseline", "optimized"))
   consistent = len({(r["category"], r["complexity"]) for rows in arms.values() for r in rows}) <= 1
+  parent_base, parent_opt = (summary[arm]["median_parent_tokens"] for arm in ("baseline", "optimized"))
+  objective = st.config()["routing"]["objective"]
   return {"case_key": case_key, "reference_task_id": reference_task_id or None,
+          "evaluation_objective": objective, "primary_metric": "median_parent_tokens" if objective == "parent-work" else "median_processed_tokens",
+          "parent_token_reduction_percent": round(100 * (parent_base - parent_opt) / parent_base, 2)
+            if consistent and parent_base and parent_opt is not None else None,
           "arms": summary, "excluded_incomplete_or_unaccepted": excluded,
           "consistent_classification": consistent,
           "total_token_reduction_percent": round(100 * (base - opt) / base, 2) if consistent and base and opt is not None else None,

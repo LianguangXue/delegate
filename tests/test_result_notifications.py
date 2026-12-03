@@ -315,6 +315,7 @@ class NotificationTests(DeliveryFixture):
     self.assertIsNone(st.job("jfixture").get("collected_at"))
     self.assertTrue(self.stop())
     self.assertEqual(notice["next_result_call"]["arguments"]["job_id"], "jfixture")
+    self.assertEqual(notice["next_result_call"]["arguments"]["result_view"], "auto")
 
   def deadline_fixture(self, **overrides: Any) -> dict[str, Any]:
     fields = {"status": "running", "phase": "executing", "timeout_seconds": 3600,

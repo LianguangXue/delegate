@@ -4,6 +4,37 @@
 不能从模型名或 API 标价推出订阅额度的最优解。下面是已应用的路由规则和主 agent 的
 执行指引；它没有新增一个付费分类模型，也没有另起一个自动 DAG 调度器。
 
+## 主 agent 工作量优先
+
+默认目标为 `routing.objective="parent-work"`，已有配置缺少该字段时同样生效。父会话明确目标、权限、验收标准，适合独立完成的实现、验证和修复交给同一个 worker 做到可验收；父会话保留决定权。简单查询、小修订和必须来回同步的工作可以就地完成。改动行数较少、但需要测试或回放的任务仍按实际验证工作量比较。
+
+自动规划先满足能力、授权、预算和额度保留要求。就地执行用父侧预计 token；委派用预计交接及验收 token，有足够同宿主同类历史时使用父会话分摊样本，并按报告验收率调整。保留预计父侧工作量最低值 115% 内的路线；如果这些路线都有足够的同宿主交互记录，再比较每份合格交付预计需要的父侧工具调用轮数。剩余候选继续按总工作量、已有额度和模型策略比较。父侧估算是代理指标，同宿主分摊值也包含任务协调以外的上下文。没有父侧计量的宿主可用 `delegate_task report` 的通信覆盖和工具调用数评估。匹配且验收通过的冻结案例可通过 `delegate_task compare` 查看实测 `parent_token_reduction_percent`。
+
+`delegate_control(action="status")` 显示 `optimization_objective`。需要恢复原有总量排序时使用 `delegate_configure(section="routing", value={"objective":"total-work"})`。会话开关、显式模型和 `preserve-parent` 等额度策略单独控制。默认目标允许同一提供商的子 agent 分担工作。
+
+## 低风险评审与额度观测
+
+只读文案可直接运行 `delegate-agent ask "复核文案是否清楚" --workflow copy-ux --operation read --files README.md`。文档核对和简单评审可用 `--task-profile '{"kind":"review","scope":"bounded","risk":"low","uncertainty":"low","validation":"inspection"}'`。MCP 的 `delegate_run` 同样支持在这些任务上省略 agent、model 和 effort。显式目标或模型继续约束选型。读取真实服务、运行测试和写入工作树要声明实际能力。比较只在已获授权的角色、相同能力档和预计用量接近的候选中进行，保留内联选项。回执列出选中路线、资金来源与备选；API 账户按各自身份和可观测余额处理。
+
+日常读取默认用精简回执。`delegate_job(action="status", since=上一次的status_cursor)` 只回报有意义的变化。`watcher_active` 表示实际有活跃等待器；`arm_background_wait` 需要在宿主后台执行给出的命令和标准输入。`detail=true` 可查完整状态和验收记录。结构化报告的首段为 `## Delegate summary`，附件为 `## Details`。默认收取将长报告以完整文件和 SHA-256 交付，自动生成的私有副本随已结算任务按 GC 保留期回收，自选导出路径继续由父会话管理。检查证据后再验收；`result_view=summary` 只预览，`page` 读取正文。
+
+15–59 分钟任务在剩余 20% 时给父会话一次临期提醒；一小时及以上保留提前 15 分钟提醒。极短或不限时任务保持安静。原生 Codex 如需一次性预授权延时，可在 run 中传 `auto_extend={"seconds":300,"max_observed_tokens":500000}`（CLI 对应 `--auto-extend`）。这是**本次任务累计已观测输入加输出**的闸门，包括缓存输入；原生事件按批次上报，实际用量可能跨过阈值。缺少近期计量或有效进度、已人工改时限、或新总时限超过配置上限时，沿用原时限。有共享账本或 loop 预算时还会取可核对剩余额度与本次上限的较小值；并行消耗或账本不可核实时不开启延时。默认关闭；需要严格账单硬上限时请保持关闭。
+
+评估使用自然任务。AM 七天统计提供每个已验收工作项非缓存用量、首次通过情况和耗时。`delegate_task(action="report")` 的 `parent_communication` 提供已观测任务调用数与 UTF-8 回执正文大小，`by_job` 中的 `through_delivery` 是首次完整交付时的累计值。旧记录显示覆盖缺口；字节数不能直接换算订阅额度。
+
+## 派单与重试
+
+在同一主会话内，`work_item` 表示逻辑工作项，`request_id` 表示一次派单。先选稳定的请求 ID，再发送。原回执丢失时，在同一会话用原参数和原 ID 重发。回执的 `dispatch_state` 为 `created` 或 `replayed`。等待时间、通知方式和理由文字可以调整；原任务的运行设置继续生效。修改任务、模型、权限等执行参数需要新的请求 ID。同一个 ID 会继续指向已失败的作业。过期记录已被回收时会报告原任务 ID。
+
+```sh
+delegate-agent ask auto "按接口契约复核迁移方案" --session-id "$SID" --operation read \
+  --work-item migration --request-id migration-review-1
+```
+
+MCP 调 `delegate_run` 时传相同的 `session_id`、`work_item` 和 `request_id`。前台 CLI 会在等待前将任务坐标打印到 stderr。拿到回执后按 `next_call` 等待或收取；旧调用未带请求 ID 时可通过原会话的 `delegate_job(action="list")` 找回任务。报告验收使用 `accepted`、`needs-work` 或 `blocked`，并附具体证据。验收参数出错只需修正该任务的 `verify` 调用。
+
+需要两份独立意见时，给两个只读调用都传 `blind_context=true`（CLI 用 `--blind`），共用 `work_item`、分别指定 `request_id` 和所需评审模型。并发和工作项尝试上限仍然适用。
+
 ## 为什么改变
 
 之前先按模型档位、家族偏好删候选，随后才比较 token 与额度。即使另一个合格模型
@@ -17,7 +48,7 @@
    显式选定的角色／模型／effort 继续遵从调用方；auto 不会越过角色或账号权限。
 2. 比较预计完成 token：有足够同类且已验收／失败的数据时计入失败尝试与主线程交接；
    样本不足用标明 bootstrap 的估算。各订阅额度、API 金额、缓存 token 不换算成同一种钱。
-3. 只在最低预计 token 的 115% 范围内做额度择优。这个 15% 是允许的小幅估算工作量
+3. 默认先应用上述父侧工作量比较，再在剩余候选的最低预计总 token 的 115% 范围内做额度择优。这个 15% 是允许的小幅估算工作量
    交换，不是承诺实际消耗只增加 15%，也不是账单或运行中硬上限。
 4. 该范围内有已知剩余至少 40% 的候选时，暂缓选择已知剩余不超过 20% 的候选。
    没有 reset 时间也能识别这种压力差；unknown 不被假定充足或耗尽。
@@ -27,7 +58,7 @@
 既有主会话保留策略先于这个比较：preserve-parent／preserve-claude、关键低额度、
 大量工作时主额度不超过 20% 仍可排除主会话。计划用 parent_reserved 标明。
 极小、明确的工作仍留在主会话；有合格快档 worker 时，不让强档主会话吞掉大量机械工作。
-冷启动估算会倾向保留普通短任务在主会话，不能据此声称真实主模型成本更低。
+冷启动交接估算用于比较普通任务；实际节省以可比工作项的验收记录和父侧用量为准。
 
 状态里的 model_policy.selection 和计划里的 selection_policy 展示阈值、比较数量、
 被暂缓的 provider 及成本范围；candidates 保留首选和其他可行方案，避免只看到一个模型。

@@ -8,7 +8,6 @@ import uuid
 import storage as st
 from lifecycle import ACTIVE, alive, identity, reconcile
 import delivery
-import result_delivery
 import hosts
 
 LEASE_SECONDS = 30
@@ -133,8 +132,9 @@ def wait(payload: dict[str, Any]) -> dict[str, Any]:
       job = reconcile(jid)
       if job["status"] not in ACTIVE - {"orphaned"}:
         return {"id": jid, "session_id": sid, "status": job["status"],
-          "notification": "Delegate finished; collect all result pages and validate before acceptance",
-          "needs_result": not bool(job.get("collected_at")), "next_result_call": result_delivery.next_call(job)}
+          "notification": "Delegate finished; collect its result and validate the evidence before acceptance",
+          "needs_result": not bool(job.get("collected_at")), "next_result_call": {
+            "name": "delegate_job", "arguments": {"session_id": sid, "job_id": jid, "action": "result", "result_view": "auto"}}}
       if background and (warning := delivery.claim_parent_deadline(job, sid, hosts.caller_host())):
         return {"id": jid, "session_id": sid, "status": "running", "needs_result": False,
           "parent_deadline_warning": warning, "notification": delivery.parent_deadline_notice(jid, sid, warning),
