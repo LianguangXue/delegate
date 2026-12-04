@@ -3,6 +3,11 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.33.1
+
+- Admission prunes terminal jobs and reconciles crashed workers on the owning kernel. Verified orphan session members receive TERM and, if still running on a later sweep, KILL.
+- Capacity waits run outside dispatch locks. The default is 20 seconds, configurable per submission with `capacity_wait_seconds` (CLI `--capacity-wait-seconds`, 0..86400). A full pool returns `wait_capacity` and the active count without starting a worker.
+
 ## delegate 0.33.0
 
 - Consult explicitly offered parent sessions through AM 0.7.0. Directory searches return scoped evidence and logical recipient addresses. Question and reply notices share one durable claim across hooks, native safe points and background waiters.

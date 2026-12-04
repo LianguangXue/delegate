@@ -22,7 +22,7 @@ def submission(session_id: str) -> Iterator[None]:
 def fingerprint(arguments: dict[str, Any]) -> str:
   """Identify the submitted work and authorizations before auto-routing chooses a backend."""
   contract = {k: v for k, v in arguments.items() if k not in {
-    "request_id", "session_id", "notify", "await_completion", "rationale",
+    "request_id", "session_id", "capacity_wait_seconds", "notify", "await_completion", "rationale",
   }}
   if contract.get("auto_extend") is None:
     contract.pop("auto_extend", None)  # Preserve signatures from before optional grants existed.

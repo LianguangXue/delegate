@@ -124,11 +124,13 @@ commits.git(__import__('pathlib').Path(sys.argv[2]),'-c','alias.pause=!sleep 20'
 """
     proc=subprocess.Popen([sys.executable,'-c',script,str(Path(commits.__file__).parent),str(self.wt)])
     try:
-      for _ in range(100):
+      record=None
+      deadline=time.monotonic()+30
+      while proc.poll() is None and time.monotonic()<deadline:
         record=st.job('jfixture').get('backend_identity')
         if record and lifecycle.group_running(record):break
         time.sleep(.02)
-      self.assertTrue(record)
+      self.assertTrue(record and lifecycle.group_running(record))
       proc.kill();proc.wait(timeout=5)
       self.assertEqual(lifecycle.reconcile('jfixture')['status'],'orphaned')
       lifecycle.cancel_orphan('jfixture')

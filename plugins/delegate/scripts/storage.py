@@ -203,4 +203,8 @@ def update_job(job_id: str, **updates: Any) -> dict[str, Any]:
     value = job(job_id)
     value.update(updates)
     write("job-" + key(job_id) + ".json", value)
+    if updates.get("status") in {"completed", "failed", "cancelled", "timed_out"}:
+      indexed = read("active.json", [])
+      if job_id in indexed:
+        write("active.json", [jid for jid in indexed if jid != job_id])
     return value

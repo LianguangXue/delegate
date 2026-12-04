@@ -120,8 +120,9 @@ class DelegationTests(unittest.TestCase):
   def test_global_concurrency_across_sessions(self) -> None:
     service.run(**self.args, one_shot=True)
     service.run(**dict(self.args, session_id="s2"), one_shot=True)
-    with self.assertRaisesRegex(ValueError, "concurrency"):
-      service.run(**dict(self.args, session_id="s3"), one_shot=True)
+    full = service.run(**dict(self.args, session_id="s3"), one_shot=True, capacity_wait_seconds=0)
+    self.assertEqual((full["action"], full["active_count"], full["session_jobs"]), ("wait_capacity", 2, []))
+    self.assertEqual(service.subprocess.Popen.call_count, 2)
 
   def test_known_exhaustion_blocks_unknown_does_not_fabricate(self) -> None:
     value = {"status": "known", "data": {"rateLimits": {"primary": {"usedPercent": 96}}}}
@@ -261,7 +262,7 @@ class DelegationTests(unittest.TestCase):
     receipt = service.run(**self.args, one_shot=True)
     jid = receipt["id"]
     st.update_job(jid, status="orphaned")
-    with patch("service.reconcile", side_effect=lambda _: st.job(jid)):
+    with patch("service.reconcile", side_effect=lambda _, **kw: st.job(jid)):
       payload = {"session_id": "s1", "hook_event_name": "Stop"}
       self.assertIn("orphaned", delegate.hook(payload)["reason"])
       self.assertEqual(service.jobs("s1", "result", jid, wait_seconds=50)["status"], "orphaned")
@@ -494,13 +495,14 @@ class WorkspaceTests(unittest.TestCase):
         st.write("job-canceltest.json", value)
         process = subprocess.Popen([sys.executable, str(Path(image["path"]) / "worker.py"), "canceltest"])
         try:
-          deadline = time.monotonic() + 5
-          while not st.job("canceltest").get("backend_identity") and time.monotonic() < deadline:
+          startup_deadline = time.monotonic() + 30
+          while process.poll() is None and not st.job("canceltest").get("backend_identity") and time.monotonic() < startup_deadline:
             time.sleep(0.05)
           self.assertTrue(st.job("canceltest").get("backend_identity"))
           time.sleep(0.2)
           st.update_job("canceltest", cancel_requested=True)
-          while process.poll() is None and time.monotonic() < deadline + 8:
+          shutdown_deadline = time.monotonic() + 8
+          while process.poll() is None and time.monotonic() < shutdown_deadline:
             current = st.job("canceltest")
             if lifecycle.alive(current.get("backend_identity")):
               self.assertIn(current["status"], lifecycle.ACTIVE)

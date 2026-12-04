@@ -2,7 +2,7 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.33.0. Activation is configurable; new installations default off.
+Version 0.33.1. Activation is configurable; new installations default off.
 
 To consult an existing parent session, use AM 0.7.0+ and `delegate_exchange`. Discover evidence and opted-in peers in the same AM store, then address one session if its context is needed. [Cross-harness consultation](docs/CONSULTATION.zh-CN.md)
 

@@ -600,6 +600,8 @@ def _run_ask(args: argparse.Namespace) -> int:
     call_kwargs["escalate"] = True
   if args.review_of is not None:
     call_kwargs["review_of"] = args.review_of
+  if args.capacity_wait_seconds is not None:
+    call_kwargs["capacity_wait_seconds"] = args.capacity_wait_seconds
   if args.timeout_seconds is not None:
     call_kwargs["timeout_seconds"] = args.timeout_seconds
   if args.auto_extend is not None:
@@ -752,6 +754,7 @@ def parser() -> argparse.ArgumentParser:
   ask.add_argument("--workflow", default="auto", help="Advisory workflow tag")
   ask.add_argument("--blind", action="store_true", help="Enforce blind independent second-opinion contract")
   ask.add_argument("--acceptance", help="Evidence required from this worker")
+  ask.add_argument("--capacity-wait-seconds", type=int, help="Wait in code for a free worker slot (0..86400)")
   ask.add_argument("--timeout-seconds", type=int, help="Total job time under configured limits")
   ask.add_argument("--auto-extend", type=json.loads, metavar="JSON", help="One-time Codex grant with seconds and max_observed_tokens")
   ask.add_argument("--request-id", help="Stable ID for one submission; repeat it to recover the same job")

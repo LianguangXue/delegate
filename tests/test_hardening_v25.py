@@ -222,8 +222,8 @@ class HardeningV25Tests(unittest.TestCase):
 
   def test_lifecycle_helper_identity_separation_and_dead_orphan_cancel(self) -> None:
     jid = "j" + "5" * 16
-    inf_id = {"pid": 999991, "start": "10", "boot": "boot-a"}
-    hlp_id = {"pid": 999992, "start": "20", "boot": "boot-a"}
+    inf_id = {"pid": 999991, "start": "10", "boot": lifecycle.execution_host()["boot"]}
+    hlp_id = {"pid": 999992, "start": "20", "boot": lifecycle.execution_host()["boot"]}
     st.write("job-" + jid + ".json", {
       "id": jid,
       "session_id": "s_life",

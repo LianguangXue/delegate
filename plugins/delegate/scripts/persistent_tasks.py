@@ -19,7 +19,7 @@ import runtime_image
 import source_inputs
 import runtime
 import storage as st
-from lifecycle import ACTIVE, alive, group_running, identity, reconcile
+from lifecycle import ACTIVE, watch_child, alive, group_running, identity, reconcile
 import hosts
 
 TERMINAL = {"completed", "cancelled", "stopped"}
@@ -260,6 +260,7 @@ def ensure_controller(loop_id: str) -> None:
     with os.fdopen(fd, "ab") as error:
       proc = subprocess.Popen([sys.executable, str(Path(loop["runtime_image"]["path"]) / "delegate.py"), "loop-worker", loop_id],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=error, start_new_session=True)
+      watch_child(proc)
     with st.locked():
       loop = load(loop_id)
       if (loop.get("controller_starting") or {}).get("token") == token:
@@ -308,8 +309,13 @@ def tick(loop_id: str) -> bool:
   disabled = owner.get("mode_revision", 0) != loop["mode_revision"] and owner["mode"] != "auto"
   if disabled and loop["requested"] == "run":
     loop = update(loop_id, requested="pause", note="Parent disabled new delegation; current child may finish")
+  if current and current["status"] == "orphaned":
+    current = reconcile(current["id"], reap=True)
+    cleanup = current.get("orphan_cleanup") or {}
+    if current["status"] == "orphaned" and time.time() - cleanup.get("started_at", 0) < 15:
+      return True
   if current and current["status"] in ACTIVE - {"orphaned"}:
-    current = reconcile(current["id"])
+    current = reconcile(current["id"], reap=True)
     if loop["requested"] == "cancel" and current["status"] in ACTIVE:
       service.jobs(loop["session_id"], "cancel", current["id"])
     if loop["requested"] == "run":
@@ -386,8 +392,7 @@ def tick(loop_id: str) -> bool:
   if spent["unknown_attempts"] or (loop["token_budget"] and spent["tokens"]["processed_tokens"] >= loop["token_budget"]):
     event(loop_id, "blocked", "Unknown usage or token budget reached; no additional inference authorized")
     return False
-  active = [reconcile(j) for j in st.read("active.json", [])]
-  if sum(j["status"] in ACTIVE for j in active) >= st.config()["max_concurrency"]:
+  if len(service.sweep_active()) >= st.config()["max_concurrency"]:
     return True
   if current:
     loop = update(loop_id, cycle=loop["cycle"] + 1, attempt=1, previous_job=current["id"], current_job=None, pending=None)
@@ -411,6 +416,9 @@ def tick(loop_id: str) -> bool:
   with launch_binding(loop):
     receipt = service.run(session_id=loop["session_id"], one_shot=loop["one_shot"],
       work_item=loop_id + "-c" + str(loop["cycle"]), notify=True, **spec)
+  if receipt.get("action") == "wait_capacity":
+    update(loop_id, pending=None)
+    return True
   if not receipt.get("id") or receipt.get("action"):
     event(loop_id, "blocked", "Planner returned " + str(receipt.get("action")) + "; parent action required; no forced worker")
     return False

@@ -17,7 +17,7 @@ import uuid
 import storage as st
 import advisory
 from codex_rpc import CodexRPC, models
-from lifecycle import ACTIVE, alive, identity, reconcile, cancel_orphan, group_running, has_active_group
+from lifecycle import ACTIVE, watch_child, execution_host, alive, identity, reconcile, cancel_orphan, group_running, has_active_group
 import budget
 import gc_store
 import thread_cleanup
@@ -878,6 +878,25 @@ def _job_category(category: str, plan: dict[str, Any], previous: dict[str, Any] 
   return value[:80]
 
 
+CAPACITY_WAIT_SECONDS = 20
+
+
+def active_slots_locked() -> list[str]:
+  """Prune settled references while preserving concurrent registrations and job results."""
+  indexed = st.read("active.json", [])
+  active = [jid for jid in dict.fromkeys(indexed) if st.job(jid)["status"] in ACTIVE]
+  if active != indexed:
+    st.write("active.json", active)
+  return active
+
+
+def sweep_active() -> list[str]:
+  for jid in dict.fromkeys(st.read("active.json", [])):
+    reconcile(jid, reap=True)
+  with st.locked():
+    return active_slots_locked()
+
+
 def _dispatch_receipt(session_id: str, receipt: dict[str, Any]) -> dict[str, Any]:
   """Attach the next existing-job call to both admissions and work-item guard decisions."""
   if receipt.get("status") and receipt.get("id"):
@@ -915,7 +934,7 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
         blind_context: bool = False, review_gate: bool = False,
         estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
         request_id: str | None = None,
-        auto_extend: dict[str, Any] | None = None) -> dict[str, Any]:
+        auto_extend: dict[str, Any] | None = None, capacity_wait_seconds: int = CAPACITY_WAIT_SECONDS) -> dict[str, Any]:
   """Dispatch under the resume guard, then wait without blocking worker archival.
 
   Args:
@@ -971,6 +990,8 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
   Raises:
     ValueError: If arguments, permissions, contracts, or authorization checks fail.
   """
+  if type(capacity_wait_seconds) is not int or not 0 <= capacity_wait_seconds <= 86400:
+    raise ValueError("capacity_wait_seconds must be 0..86400")
   if type(wait_seconds) is not int or not 0 <= wait_seconds <= 50:
     raise ValueError("wait_seconds must be 0..50")
   if type(background) is not bool:
@@ -985,18 +1006,43 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
   arguments = locals().copy()
   arguments.pop("background")
   arguments.pop("wait_seconds")
-  if request_id is None:
-    receipt = _dispatch(**arguments)
-  else:
-    if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id):
-      raise ValueError("request_id must contain 1..100 letters, digits, underscores or hyphens")
-    signature = registration.fingerprint(arguments)
-    with registration.submission(session_id):
-      prior = registration.previous_submission(session_id, request_id, signature)
-      if prior is None:
-        receipt = _dispatch(**arguments, request_signature=signature)
+  arguments.pop("capacity_wait_seconds")
+  if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", request_id)):
+    raise ValueError("request_id must contain 1..100 letters, digits, underscores or hyphens")
+  signature = registration.fingerprint(arguments) if request_id else ""
+  deadline = time.monotonic() + capacity_wait_seconds
+  expected_task = None
+  while True:
+    if request_id is None:
+      receipt = _dispatch(**arguments, capacity_task=expected_task)
+    else:
+      with registration.submission(session_id):
+        prior = registration.previous_submission(session_id, request_id, signature)
+        receipt = ({**summary(reconcile(prior["id"])), "dispatch_state": "replayed"} if prior is not None
+                   else _dispatch(**arguments, request_signature=signature, capacity_task=expected_task))
+    if receipt.get("action") != "wait_capacity":
+      break
+    expected_task = receipt["task_id"]
+    next_sweep = time.monotonic() + 5
+    while time.monotonic() < deadline:
+      time.sleep(min(2, max(0, deadline - time.monotonic())))
+      if time.monotonic() >= next_sweep:
+        active = sweep_active()
+        next_sweep = time.monotonic() + 5
       else:
-        receipt = {**summary(reconcile(prior["id"])), "dispatch_state": "replayed"}
+        active = st.read("active.json", [])
+      state = st.session(session_id)
+      owned = set(state["jobs"])
+      receipt.update(active_count=len(active), limit=st.config()["max_concurrency"],
+                     session_jobs=[jid for jid in active if jid in owned])
+      if (request_id and request_id in state.get("dispatch_requests", {})) or len(active) < receipt["limit"]:
+        break
+    else:
+      if request_id:
+        existing = registration.previous_submission(session_id, request_id, signature)
+        if existing:
+          receipt = {**summary(reconcile(existing["id"])), "dispatch_state": "replayed"}
+      break
   if wait_seconds and receipt.get("id") and "action" not in receipt:
     waited = jobs(session_id, "result", receipt["id"], wait_seconds=wait_seconds)
     waited.update({k: receipt[k] for k in ("request_id", "dispatch_state") if k in receipt})
@@ -1025,7 +1071,7 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
           workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
           estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
         request_id: str | None = None,
-        auto_extend: dict[str, Any] | None = None) -> dict[str, Any]:
+        auto_extend: dict[str, Any] | None = None, capacity_wait_seconds: int = CAPACITY_WAIT_SECONDS) -> dict[str, Any]:
   """Start a delegated task via ``run()`` with optional workflow/blind/review-gate contracts.
 
   Args:
@@ -1100,9 +1146,10 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         blind_context: bool = False, review_gate: bool = False,
         estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
         request_id: str | None = None, request_signature: str = "",
-        auto_extend: dict[str, Any] | None = None) -> dict[str, Any]:
+        auto_extend: dict[str, Any] | None = None, capacity_task: str | None = None) -> dict[str, Any]:
   """Validate authorization and selection, then start a detached bounded worker."""
   st.key(session_id)
+  sweep_active()
   workflow = _validate_advisory_args(workflow, blind_context, review_gate, estimated_lines)
   independent = bool(request_id and (blind_context or workflow == "dual-plan") and not resume_job and not review_of)
   launch = persistent_tasks.context(session_id)
@@ -1525,24 +1572,28 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
                  independent_review=independent and resolved_permissions == "read-only" and not launch)
   if launch:
     value.update(loop_id=launch["loop_id"], loop_cycle=launch["cycle"], loop_attempt=launch["attempt"], loop_launch_key=launch["key"])
-  for active_id in st.read("active.json", []):
-    reconcile(active_id)
+  value["execution_host"] = execution_host()
+  value["launcher_identity"] = identity(os.getpid())
   with st.locked():
     registration.recover_locked()
     state = st.session(session_id)
     authorize(state)
-    active = [j for j in st.read("active.json", []) if st.job(j)["status"] in ACTIVE]
+    if capacity_task and (parent_task["id"] != capacity_task or (not launch and state.get("active_task") != capacity_task)):
+      raise ValueError("Parent task changed during capacity wait; replan in the current task")
+    active = active_slots_locked()
     if decision := optimizer.validate_locked(parent_task, value, plan_id):
       return decision
-    if len(active) >= cfg["max_concurrency"]:
-      raise ValueError("Global concurrency limit reached; collect existing work first")
+    limit = st.config()["max_concurrency"]
+    if len(active) >= limit:
+      return {"action": "wait_capacity", "limit": limit, "active_count": len(active), "task_id": parent_task["id"],
+              "session_jobs": [jid for jid in active if jid in state["jobs"]], "retry_after_seconds": 10,
+              "reason": "All slots are occupied. Retry the same submission after capacity frees."}
     if len(state["jobs"]) >= cfg["max_session_jobs"]:
       raise ValueError("Session job limit reached; change the limit explicitly to continue")
     if previous and any(st.job(j).get("thread_id") == previous["thread_id"] for j in active):
       raise ValueError("This backend thread already has an active job")
     if launch:
       persistent_tasks.validate_launch_locked(launch, value)
-    st.write("active.json", active)
     registration.commit_locked(value)
   try:
     child = subprocess.Popen([sys.executable, str(Path(image["path"]) / "worker.py"), job_id],
@@ -1553,7 +1604,12 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     failed = st.update_job(job_id, status="failed", error=str(exc), finished_at=time.time(),
                            inference_state="not_started", failure_kind="infrastructure")
     return {**summary(failed), "dispatch_state": "created"}
-  st.update_job(job_id, worker_pid=child.pid, worker_identity=identity(child.pid))
+  with st.locked():
+    registered = st.job(job_id)
+    registered.update(worker_pid=child.pid, worker_identity=registered.get("worker_identity") or identity(child.pid),
+                      launcher_identity=None)
+    st.write("job-" + job_id + ".json", registered)
+  watch_child(child, job_id)
   return {**summary(st.job(job_id)), "dispatch_state": "created"}
 
 
@@ -1594,6 +1650,8 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
   value = reconcile(job_id)
   if value["session_id"] != session_id:
     raise ValueError("Job belongs to another session")
+  if value["status"] == "orphaned" and action in {"status", "inspect", "result", "watch"}:
+    value = reconcile(job_id, reap=True)
   if action == "status":
     status = summary(value)
     if followup := result_delivery.review_followup(value):
