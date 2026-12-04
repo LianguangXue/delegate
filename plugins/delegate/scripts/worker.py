@@ -751,7 +751,7 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     if current.get("cancel_requested"):
       raise InterruptedError("Antigravity worker cancelled before launch")
     persistent_tasks.check_child_launch(current)
-    dispatch_policy.check_job(current)
+    check_dispatch(current)
     capabilities.validate_grant(current)
 
   if perms == "read-only":
@@ -784,6 +784,18 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
   return outcome
 
 
+def check_dispatch(job: dict[str, Any]) -> None:
+  """Verify current policy and the managed attempt immediately before native inference."""
+  dispatch_policy.check_job(job)
+  if job.get("schedule"):
+    import scheduler
+    current=st.job(job["id"])
+    if (current.get("cancel_requested") or current["status"] not in {"queued","running"}
+        or current["schedule"].get("generation")!=job["schedule"].get("generation")):
+      raise InterruptedError("Managed attempt was cancelled or superseded")
+    scheduler.authorize(current)
+
+
 def main(job_id: str) -> None:
   """Run exactly one job and always leave a terminal record on handled failures."""
   os.umask(0o077)
@@ -800,7 +812,7 @@ def main(job_id: str) -> None:
     runtime_image.require_worker(value, Path(__file__).resolve().parent)
     persistent_tasks.check_child_launch(value)
     runtime_verified = True
-    dispatch_policy.check_job(value)
+    check_dispatch(value)
     if value["cancel_requested"]:
       outcome = {"status": "cancelled"}
       return
@@ -916,4 +928,6 @@ def main(job_id: str) -> None:
 
 
 if __name__ == "__main__":
-  main(sys.argv[1])
+  import scheduler
+  if scheduler.attach(sys.argv[1], sys.argv[2] if len(sys.argv) == 3 else None):
+    main(sys.argv[1])

@@ -170,3 +170,5 @@ substantial independent work, use ONE call:
 | [Runtime & loops](references/runtime-and-loops.md) | Using `delegate_loop` (`persistent`/`loop`), `timeout_seconds=0`, `extend`/`runtime`, `asyncRewake` watchers, `default_mode`, or admission edge cases |
 | [Handoff & commits](references/handoff-and-commits.md) | Binding `am` scopes (`delegate_handoff`), `delegate_inspect` (`check`/`checkpoint`/`metrics`), `delegate_exchange` (`search`/`publish`/`watch`/`stage`/`ask`), or `allow_commit` |
 | [Accounting](references/accounting.md) | Interpreting usage ledgers, cached vs uncached tokens, `token_budget`, `case_key` comparisons, or `native_agents` / `resolve-native` |
+
+On a configured durable executor, keep the queued attempt ID and logical task ID. Use the logical ID as resume_job with new instructions and a new request_id for an intentional wake; use delegate_job history to inspect attempts. Preserve a needed artifact with retain/pin before expiry.

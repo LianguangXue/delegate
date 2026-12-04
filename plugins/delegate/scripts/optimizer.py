@@ -432,7 +432,7 @@ def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] 
   if independent_request and not open_gate_rounds(jobs):
     comparable = [j for j in jobs if not (
       j.get("independent_review") and j.get("request_id") != independent_request
-      and j["status"] in {"queued", "running", "completed"})]
+      and j["status"] in {"scheduled", "queued", "running", "completed"})]
   running = [j["id"] for j in comparable if j["status"] in ACTIVE]
   if running:
     return {"action": "wait", "job_ids": running, "reason": "This work item already has running work"}
@@ -448,6 +448,10 @@ def work_state(task: dict[str, Any], work_item: str, jobs: list[dict[str, Any]] 
             "reason": "Existing result awaits verification; collect it and verify the original job"}
   accepted = [j for j in comparable if j.get("status") == "completed" and not j.get("error") and j.get("review") == "accepted" and (
     not latest_subject or (j is latest_subject and subject_verdict == "passed"))]
+  if resume_job and accepted:
+    source = next((j for j in jobs if j["id"]==resume_job and j.get("schedule")),None)
+    if source:
+      accepted = [j for j in accepted if (j.get("schedule") or {}).get("logical_id")!=source["schedule"]["logical_id"]]
   if accepted and not accepted[-1].get("evidence_checkpoint"):
     return {"action": "replan", "job_id": accepted[-1]["id"], "work_item": work_item,
       "reason": "Accepted result lacks an evidence checkpoint; revalidate before reuse",
@@ -1043,7 +1047,7 @@ def validate_locked(task: dict[str, Any], job: dict[str, Any], plan_id: str = ""
     review_key(current, st.job(job["review_of"]), job["session_id"], job["work_item"])
   if job.get("review_gate") or (job.get("task_profile") or {}).get("kind") == "review":
     job["review_round_number"] = 1 + len(open_gate_rounds(siblings))
-  blocked = work_state(current, job["work_item"], siblings, resume_job=job.get("resume_job"),
+  blocked = work_state(current, job["work_item"], siblings, resume_job=(job.get("schedule") or {}).get("parent_attempt") or job.get("resume_job"),
                        independent_request=job.get("request_id") if job.get("independent_review") else None)
   if blocked and blocked["action"] in {"wait", "collect", "reuse"}:
     return blocked

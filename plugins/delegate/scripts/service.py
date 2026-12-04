@@ -25,6 +25,8 @@ import credentials
 import accounting
 import optimizer
 import registration
+import scheduler
+import retention
 import commits
 import runtime
 import runtime_image
@@ -373,7 +375,7 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
       if strategy is not None:
         state["strategy"] = strategy
       st.save_session(session_id, state)
-    public = {k: v for k, v in state.items() if k != "dispatch_requests"}
+    public = {k: v for k, v in state.items() if k not in {"dispatch_requests","lifecycle_heads","lifecycle_attempts"}}
     if detail:
       public["configured_agents"] = cfg["agents"]
     else:
@@ -682,6 +684,14 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
   advice = at.recovery_advice(value)
   if advice is not None:
     output["recovery_advice"] = advice
+  if meta := value.get("schedule"):
+    output.update(logical_task_id=meta["logical_id"], attempt_id=value["id"], attempt_number=meta["attempt"],
+      wake_mode=meta.get("wake_mode"), scheduler_phase=value.get("phase"), retention_state=value.get("retention_state","hot"))
+    if value["status"]=="scheduled":
+      sample=st.read("scheduler-heartbeat-"+st.key(meta["node"])+".json",{}) or {}
+      queue=sample.get("next_waiting",[]) if sample.get("store")==meta["store"] else []
+      output["queue"]={"executor":meta["node"],"observed_at":sample.get("at"),
+                       "sample_position":queue.index(value["id"])+1 if value["id"] in queue else None}
   output["record_path"] = str(st.root() / ("job-" + value["id"] + ".json"))
   return output
 
@@ -934,7 +944,8 @@ def run(session_id: str, agent: str, model: str, effort: str, task: str, accepta
         blind_context: bool = False, review_gate: bool = False,
         estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
         request_id: str | None = None,
-        auto_extend: dict[str, Any] | None = None, capacity_wait_seconds: int = CAPACITY_WAIT_SECONDS) -> dict[str, Any]:
+        auto_extend: dict[str, Any] | None = None, capacity_wait_seconds: int = CAPACITY_WAIT_SECONDS,
+        durable: bool | None = None, wake_mode: str | None = None) -> dict[str, Any]:
   """Dispatch under the resume guard, then wait without blocking worker archival.
 
   Args:
@@ -1071,7 +1082,8 @@ def start(session_id: str, agent: str, model: str, effort: str, task: str, accep
           workflow: str = "auto", blind_context: bool = False, review_gate: bool = False,
           estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
         request_id: str | None = None,
-        auto_extend: dict[str, Any] | None = None, capacity_wait_seconds: int = CAPACITY_WAIT_SECONDS) -> dict[str, Any]:
+        auto_extend: dict[str, Any] | None = None, capacity_wait_seconds: int = CAPACITY_WAIT_SECONDS,
+        durable: bool | None = None, wake_mode: str | None = None) -> dict[str, Any]:
   """Start a delegated task via ``run()`` with optional workflow/blind/review-gate contracts.
 
   Args:
@@ -1146,9 +1158,26 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
         blind_context: bool = False, review_gate: bool = False,
         estimated_lines: int | None = None, progress_file: str | None = None, review_of: str | None = None,
         request_id: str | None = None, request_signature: str = "",
-        auto_extend: dict[str, Any] | None = None, capacity_task: str | None = None) -> dict[str, Any]:
+        auto_extend: dict[str, Any] | None = None, capacity_task: str | None = None,
+        durable: bool | None = None, wake_mode: str | None = None) -> dict[str, Any]:
   """Validate authorization and selection, then start a detached bounded worker."""
   st.key(session_id)
+  scfg = scheduler.config()
+  if durable is not None and type(durable) is not bool:
+    raise ValueError("durable must be boolean")
+  if wake_mode not in {None,"auto","native","checkpoint"} or (wake_mode and not resume_job):
+    raise ValueError("wake_mode requires resume_job and must be auto/native/checkpoint")
+  if durable is True and not scheduler.policy(scfg):
+    raise ValueError("Durable scheduler is not active on this execution host")
+  managed = scheduler.policy(scfg)
+  if scfg and scfg["mode"]=="drain" and scheduler.local_node() in scfg["nodes"]:
+    raise ValueError("Scheduler draining; no new work admitted")
+  if managed and durable is False:
+    raise ValueError("This host uses durable admission; direct launch is disabled")
+  if resume_job and resume_job.startswith("l"):
+    resume_job = st.session(session_id).get("lifecycle_heads",{}).get(st.key(resume_job))
+    if not resume_job:raise ValueError("Unknown logical task in this session")
+
   sweep_active()
   workflow = _validate_advisory_args(workflow, blind_context, review_gate, estimated_lines)
   independent = bool(request_id and (blind_context or workflow == "dual-plan") and not resume_job and not review_of)
@@ -1176,6 +1205,68 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   previous = st.job(resume_job) if resume_job else None
   if previous and previous["session_id"] != session_id:
     raise ValueError("Resume must use the same session")
+  wake_parent = previous if previous and previous.get("schedule") else None
+  restore_kind = "new"
+  if wake_parent:
+    if agent=="auto" and (st.session(session_id)["mode"]!="auto" or not wake_parent["configured_role"].get("automatic")):
+      raise ValueError("Automatic wake requires an enabled automatic role; use an explicitly authorized one-shot role")
+    if not managed or wake_parent["schedule"]["store"] != scfg["identity"]:
+      raise ValueError("Wake this managed attempt through its active scheduler")
+    if (wake_parent["status"] in ACTIVE or not wake_parent.get("finished_at") or
+        wake_parent.get("retention_state")=="tombstone" or wake_parent.get("loop_id") or
+        has_active_group(wake_parent) or alive(wake_parent.get("worker_identity"))):
+      raise ValueError("Attempt cannot be woken until settled and retained; use loop controls for loop children")
+    limits=retention.windows(wake_parent,scfg)
+    if time.time() >= limits["archive_until"] and not wake_parent.get("lifecycle_pin"):
+      raise ValueError("Wake evidence retention expired")
+    if str(Path(cwd).resolve())!=wake_parent["source_cwd"] or (agent!="auto" and agent!=wake_parent["agent"]):
+      raise ValueError("Wake must retain the original source workspace and role")
+    if not request_id:
+      raise ValueError("Managed wake needs a new stable request_id")
+    agent = wake_parent["agent"]
+    current_cfg = st.config()
+    if (current_cfg["providers"].get(wake_parent["provider_name"]) != wake_parent["provider"]
+        or current_cfg["agents"].get(agent) != wake_parent["configured_role"]):
+      raise ValueError("Wake provider/role grant changed; inspect before starting different work")
+    if work_item and work_item != wake_parent["work_item"]:
+      raise ValueError("Wake must retain the original work item")
+    work_item = wake_parent["work_item"]
+    old_env = capabilities.from_job(wake_parent)
+    if permissions_explicit and permissions != wake_parent["permissions"]:
+      raise ValueError("Wake permission changed")
+    if roots_declared and capabilities.normalize_writable_roots(writable_roots, base_cwd=str(Path(cwd).resolve())) != old_env["writable_roots"]:
+      raise ValueError("Wake roots changed")
+    if net_declared and capabilities.normalize_network_access(network_access) != old_env.get("network_access_requested"):
+      raise ValueError("Wake network scope changed")
+    if requirements is not None and capabilities.normalize(requirements) != old_env["requirements"]:
+      raise ValueError("Wake requirements changed")
+    if execution_profile not in {"auto", old_env["profile"]}:
+      raise ValueError("Wake profile changed")
+    restore_kind = scheduler.restore_kind(wake_parent, wake_mode or "auto", limits)
+    if restore_kind == "checkpoint":
+      context = (context + "\n\n" + retention.checkpoint(wake_parent)).strip()
+      if len(context) + len(task) + len(acceptance) > 100000:
+        raise ValueError("Checkpoint handoff exceeds packet limit")
+      permissions, permissions_explicit = wake_parent["permissions"], True
+      writable_roots, roots_declared = list(old_env["writable_roots"]), True
+      network_access = old_env.get("network_access_requested")
+      net_declared = network_access is not None
+      requirements = old_env["requirements"]
+      required_files = input_contract.normalize(list(dict.fromkeys([*wake_parent.get("required_files", []), *required_files])), "required_files")
+      if old_env["profile"] in capabilities.PROFILES:
+        execution_profile = old_env["profile"]
+      if source_inputs is not None and input_paths != wake_parent.get("source_inputs", []):
+        raise ValueError("Wake source_inputs changed")
+      input_paths = list(wake_parent.get("source_inputs", []))
+      source_inputs_base = source_inputs_base or wake_parent.get("source_inputs_base")
+      if snapshot_required_files is None:
+        snapshot_required_files = wake_parent.get("snapshot_required_files", False)
+      if not output_declared:
+        output_files = list(wake_parent.get("output_files", []))
+      previous = None
+      resume_job = None
+  elif wake_mode:
+    raise ValueError("wake_mode requires a scheduler-managed attempt")
   if review_of is not None:
     prior_review = st.job(st.key(review_of))
     active_task = st.session(session_id).get("active_task")
@@ -1572,6 +1663,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
                  independent_review=independent and resolved_permissions == "read-only" and not launch)
   if launch:
     value.update(loop_id=launch["loop_id"], loop_cycle=launch["cycle"], loop_attempt=launch["attempt"], loop_launch_key=launch["key"])
+  if managed:
+    scheduler.enqueue_fields(value,scfg,wake_parent,restore_kind,automatic,one_shot)
   value["execution_host"] = execution_host()
   value["launcher_identity"] = identity(os.getpid())
   with st.locked():
@@ -1580,11 +1673,16 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     authorize(state)
     if capacity_task and (parent_task["id"] != capacity_task or (not launch and state.get("active_task") != capacity_task)):
       raise ValueError("Parent task changed during capacity wait; replan in the current task")
+    current_scheduler = scheduler.config()
+    if scheduler.policy(current_scheduler) != managed or (managed and scfg["identity"] != current_scheduler["identity"]):
+      raise ValueError("Scheduler mode changed during admission; retry the same request")
+    if managed:
+      scheduler.validate_head(value,state)
     active = active_slots_locked()
     if decision := optimizer.validate_locked(parent_task, value, plan_id):
       return decision
     limit = st.config()["max_concurrency"]
-    if len(active) >= limit:
+    if not managed and len(active) >= limit:
       return {"action": "wait_capacity", "limit": limit, "active_count": len(active), "task_id": parent_task["id"],
               "session_jobs": [jid for jid in active if jid in state["jobs"]], "retry_after_seconds": 10,
               "reason": "All slots are occupied. Retry the same submission after capacity frees."}
@@ -1595,6 +1693,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     if launch:
       persistent_tasks.validate_launch_locked(launch, value)
     registration.commit_locked(value)
+  if managed:
+    return {**summary(st.job(job_id)), "dispatch_state":"created"}
   try:
     child = subprocess.Popen([sys.executable, str(Path(image["path"]) / "worker.py"), job_id],
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -1637,7 +1737,7 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
          timeout_seconds: int | None = None, extend_seconds: int | None = None,
          result_offset: int = 0, result_limit: int = result_delivery.DEFAULT_LIMIT,
          result_sha256: str = "", result_view: str = "auto", subject_verdict: str | None = None, subject_evidence: str = "",
-         since: str = "") -> Any:
+         since: str = "", retain_days: int | None = None, pin: bool | None = None) -> Any:
   """List, inspect, interrupt, steer, or record parent verification of a task."""
   if since and (action != "status" or not isinstance(since, str) or not re.fullmatch(r"[0-9a-f]{20}", since)):
     raise ValueError("since must be a status_cursor from delegate_job status")
@@ -1647,11 +1747,39 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
   if action == "list":
     reconciled = [reconcile(j) for j in state["jobs"][-50:]]
     return [summary(j) for j in reconciled] if detail else [_compact_job_item(j) for j in reconciled]
+  if job_id.startswith("l"):
+    job_id=st.session(session_id).get("lifecycle_heads",{}).get(job_id,"")
+    if not job_id:raise ValueError("Unknown logical task in this session")
   value = reconcile(job_id)
   if value["session_id"] != session_id:
     raise ValueError("Job belongs to another session")
   if value["status"] == "orphaned" and action in {"status", "inspect", "result", "watch"}:
     value = reconcile(job_id, reap=True)
+  if action=="history":
+    if not value.get("schedule"):raise ValueError("Only scheduler attempts have a logical history")
+    logical=value["schedule"]["logical_id"]
+    ids=state.get("lifecycle_attempts",{}).get(logical,[job_id])
+    return {"logical_task_id":logical,"latest":state.get("lifecycle_heads",{}).get(logical),"attempts":[
+      {"attempt_id":v["id"],"attempt_number":v["schedule"]["attempt"],"parent_attempt":v["schedule"].get("parent_attempt"),
+       "status":v["status"],"wake_mode":v["schedule"].get("wake_mode"),"retention_state":v.get("retention_state","hot")}
+      for v in (st.job(i) for i in ids)]}
+  if action=="retain":
+    if retain_days is not None and (type(retain_days) is not int or not 1 <= retain_days <= 3650):
+      raise ValueError("retain_days must be 1..3650")
+    if (pin is not None and type(pin) is not bool) or (pin is None and retain_days is None):
+      raise ValueError("Set pin or retain_days explicitly")
+    with st.locked():
+      value=st.job(job_id)
+      if not value.get("schedule") or value.get("retention_state")=="tombstone":
+        raise ValueError("Only a retained scheduler attempt can be pinned/extended")
+      if pin is not None:value["lifecycle_pin"]=pin
+      if retain_days:value["lifecycle_keep_until"]=max(value.get("lifecycle_keep_until",0),time.time()+retain_days*86400)
+      st.write("job-"+job_id+".json",value)
+    return {"id":job_id,"pin":value.get("lifecycle_pin",False),"keep_until":value.get("lifecycle_keep_until")}
+  if value.get("retention_state") == "tombstone":
+    return {"id":job_id,"session_id":session_id,"status":value["status"],"retention_state":"tombstone",
+            "logical_task_id":value["schedule"]["logical_id"],"proof":value.get("lifecycle_evidence",{}),
+            "reason":"Full report expired; this attempt cannot be resumed"}
   if action == "status":
     status = summary(value)
     if followup := result_delivery.review_followup(value):
@@ -1680,7 +1808,7 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
           raise ValueError("Worker predates live runtime controls and cannot safely extend in place. "
             "Do not assume a record edit changes its running code; collect/resume only after it ends. "
             "For new jobs use the installed CLI/new session. " + f"Allowed totals: 0 or 10..{maximum} seconds.")
-        if current["status"] not in {"queued", "running"} or current.get("cancel_requested") or current.get("execution_finished_at"):
+        if current["status"] not in {"scheduled", "queued", "running"} or current.get("cancel_requested") or current.get("execution_finished_at"):
           raise ValueError("Runtime changes require an active execution before cancellation/teardown begins; an interrupted backend cannot be revived by extending its timer")
         before = current["timeout_seconds"]
         if extend_seconds is not None:
@@ -1776,6 +1904,12 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
         result.pop(field, None)
     return _with_wait_hint(result_delivery.page(value, result, result_offset, result_limit, result_sha256))
   if action == "cancel":
+    if value.get("phase")=="waiting_capacity":
+      with st.locked():
+        current=st.job(job_id)
+        if current.get("phase")=="waiting_capacity" and current["status"]=="scheduled":
+          scheduler.settle_locked(current,"cancelled","Cancelled by parent before admission")
+          return summary(current)
     if value["status"] == "orphaned":
       return summary(cancel_orphan(job_id))
     if value["status"] not in ACTIVE:

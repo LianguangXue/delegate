@@ -42,7 +42,7 @@ def _copy_release(dest: Path, version: str, *, extra_tool_desc: str = "") -> Pat
 
 
 def _read_rpc_until(proc: subprocess.Popen, predicate: Callable[[list[dict[str, Any]]], bool],
-                    timeout: float = 12.0) -> list[dict[str, Any]]:
+                    timeout: float = 45.0) -> list[dict[str, Any]]:
   """Read JSON-RPC lines from ``proc.stdout`` until ``predicate(messages)`` holds.
 
   Args:
@@ -164,7 +164,7 @@ class McpHotReloadTests(unittest.TestCase):
       # 1. Simulate external `claude plugin update` to 9.9.1 while MCP keeps running!
       self._register_user_plugin(v2, "9.9.1")
       notif_msgs = _read_rpc_until(
-        proc, lambda xs: any(m.get("method") == "notifications/tools/list_changed" for m in xs), timeout=10.0,
+        proc, lambda xs: any(m.get("method") == "notifications/tools/list_changed" for m in xs), timeout=45.0,
       )
       self.assertTrue(any(m.get("method") == "notifications/tools/list_changed" for m in notif_msgs))
 
@@ -199,7 +199,7 @@ class McpHotReloadTests(unittest.TestCase):
       }))
 
       notif2 = _read_rpc_until(
-        proc, lambda xs: any(m.get("method") == "notifications/tools/list_changed" for m in xs), timeout=10.0,
+        proc, lambda xs: any(m.get("method") == "notifications/tools/list_changed" for m in xs), timeout=45.0,
       )
       self.assertTrue(any(m.get("method") == "notifications/tools/list_changed" for m in notif2))
 

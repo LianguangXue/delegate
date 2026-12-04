@@ -110,8 +110,26 @@ def read(name: str, default: Any = None) -> Any:
     return copy.deepcopy(default)
 
 
+# Set only inside the scheduler-owned worker process after atomic ticket consumption.
+WORKER_FENCE: tuple[str, int] | None = None
+
+
+def sync_root() -> None:
+  """Persist renamed outbox/ticket files before acknowledging a durable transition."""
+  fd=os.open(root(),os.O_RDONLY|os.O_DIRECTORY)
+  try:os.fsync(fd)
+  finally:os.close(fd)
+
+
 def write(name: str, value: Any) -> None:
   """Replace a JSON file atomically using a same-directory temporary file."""
+  if WORKER_FENCE and name == "job-" + WORKER_FENCE[0] + ".json":
+    old = read(name)
+    if (not old or (old.get("status") in {"completed","failed","cancelled","timed_out"} and
+                    (old.get("status")!=value.get("status") or old.get("result")!=value.get("result")))
+        or old.get("schedule", {}).get("generation") != WORKER_FENCE[1]
+        or value.get("schedule", {}).get("generation") != WORKER_FENCE[1]):
+      raise InterruptedError("Stale worker generation; no record may be published")
   directory = root()
   fd, temp = tempfile.mkstemp(prefix=".write-", dir=directory)
   try:
@@ -202,6 +220,10 @@ def update_job(job_id: str, **updates: Any) -> dict[str, Any]:
   with locked():
     value = job(job_id)
     value.update(updates)
+    if value.get("schedule") and updates.get("status") in {"completed","failed","cancelled","timed_out"}:
+      import retention
+      value["lifecycle_evidence"] = retention.seal(value)
+      value.setdefault("retention_state","hot")
     write("job-" + key(job_id) + ".json", value)
     if updates.get("status") in {"completed", "failed", "cancelled", "timed_out"}:
       indexed = read("active.json", [])

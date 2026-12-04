@@ -102,6 +102,13 @@ def archive(job_id: str, finishing: bool = False) -> dict[str, Any]:
       raise
     journal.pop("resume_prepared_at", None)
     journal.pop("prepared_jobs", None)
+    if value.get("schedule"):
+      identities={}
+      for entry in journal["entries"]:
+        path=Path(entry["archive"])
+        info=path.lstat()
+        identities[path.name]=[info.st_dev,info.st_ino,info.st_size,info.st_mtime_ns]
+      journal["retention_identities"]=identities
     journal.update(status="archived", archived_at=time.time())
     st.write(name, journal)
     receipt = {"status": "archived", "thread_id": tid, "results_preserved": True,

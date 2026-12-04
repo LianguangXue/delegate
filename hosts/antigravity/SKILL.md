@@ -102,3 +102,5 @@ Parent controls subagent sandbox and tool scope per subtask (overriding role def
 - For `am` integration, bind this conversation's active `am` task using
   `delegate_handoff(action="bind", session_id=SID, am_task_id="...")`.
 - Workers must never recursively invoke `delegate` (`DELEGATE_WORKER=1` is enforced).
+
+On a configured durable executor, keep the queued attempt ID and logical task ID. Use the logical ID as resume_job with new instructions and a new request_id for an intentional wake; use delegate_job history to inspect attempts. Preserve a needed artifact with retain/pin before expiry.

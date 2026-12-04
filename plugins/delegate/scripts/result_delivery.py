@@ -120,7 +120,7 @@ def trace_receipt(job: dict[str, Any]) -> dict[str, Any]:
 
 def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
   """Project a public status/admission to actionable fields. The cursor ignores heartbeat/timer noise."""
-  keys = ("id", "job_id", "task_id", "session_id", "request_id", "dispatch_state", "work_item", "status", "agent",
+  keys = ("id", "job_id", "task_id", "logical_task_id", "attempt_id", "attempt_number", "wake_mode", "queue", "scheduler_phase", "retention_state", "session_id", "request_id", "dispatch_state", "work_item", "status", "agent",
           "provider_name", "model", "effort", "workflow", "route_origin", "review", "subject_verdict",
           "background", "completion_mode", "next_call", "review_followup", "job_runtime_version", "server_runtime_version")
   head = {k: value[k] for k in keys if value.get(k) is not None}
@@ -163,7 +163,7 @@ def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
   warning = head.get("parent_deadline_warning") or {}
   state = [head.get(k) for k in ("status", "phase", "review", "subject_verdict", "progress", "checkpoint",
                                  "next_action", "completion", "warnings", "error", "auto_extension")]
-  cursor = fingerprint(serialize([value["session_id"], value["id"], *state, warning.get("deadline_at"), runtime.get("timeout_seconds")]))[:20]
+  cursor = fingerprint(serialize([value["session_id"], value["id"], (head.get("queue") or {}).get("sample_position"), *state, warning.get("deadline_at"), runtime.get("timeout_seconds")]))[:20]
   if since and cursor == since and value["status"] in ACTIVE - {"orphaned"}:
     head = {k: head[k] for k in ("id", "session_id", "status", "next_action", "completion") if k in head}
     head["unchanged"] = True
@@ -420,6 +420,7 @@ def export(session_id: str, job_id: str, destination: str, force: bool = False, 
     raise ValueError("Job belongs to another session")
   if job["status"] in ACTIVE - {"orphaned"}:
     raise ValueError("Job is still active; use the managed waiter before exporting its terminal report")
+  if job.get("retention_state")=="tombstone":raise ValueError("Full report expired")
   text = job.get("result") or ""
   digest = fingerprint(text)
   if expected_sha and digest != expected_sha:

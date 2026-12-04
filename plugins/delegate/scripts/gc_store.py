@@ -152,7 +152,7 @@ def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, 
         continue
       stamp = record.get("finished_at") or record.get("updated_at") or record.get("created_at") or mtime
       uncollected = record.get("await_completion", True) and not record.get("collected_at")
-      is_live = jid in protected_jobs or record.get("status") in ACTIVE or uncollected or float(stamp) >= cutoff
+      is_live = bool(record.get("schedule")) or jid in protected_jobs or record.get("status") in ACTIVE or uncollected or float(stamp) >= cutoff
       if is_live:
         digest = (record.get("runtime_image") or {}).get("digest")
         if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):

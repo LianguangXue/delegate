@@ -12,7 +12,7 @@ import threading
 
 import storage as st
 
-ACTIVE = {"queued", "running", "cancelling", "orphaned", "archiving"}
+ACTIVE = {"scheduled","queued", "running", "cancelling", "orphaned", "archiving"}
 
 
 def identity(pid: int, include_zombies: bool = False) -> dict[str, Any] | None:
@@ -198,7 +198,9 @@ def reconcile(job_id: str, *, reap: bool = False) -> dict[str, Any]:
   """Release crashed workers only once their backend group has also disappeared."""
   with st.locked():
     value = st.job(job_id)
-    if value["status"] not in ACTIVE or time.time() - value["created_at"] < 15:
+    if value.get("schedule") and value.get("phase") == "waiting_capacity":
+      return value
+    if value["status"] not in ACTIVE or time.time() - (value.get("admitted_at") or value["created_at"]) < 15:
       return value
     scope = process_scope(value)
     if scope == "unknown":

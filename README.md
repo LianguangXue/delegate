@@ -2,7 +2,9 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.33.1. Activation is configurable; new installations default off.
+Version 0.34.1. Activation is configurable; new installations default off.
+
+For admission that survives a parent disconnect, deploy the durable scheduler. Local SQLite and PostgreSQL share the attempt lifecycle and 7/30/90-day retention policy. [Scheduler setup, wake and recovery](docs/LIFECYCLE.zh-CN.md)
 
 To consult an existing parent session, use AM 0.7.0+ and `delegate_exchange`. Discover evidence and opted-in peers in the same AM store, then address one session if its context is needed. [Cross-harness consultation](docs/CONSULTATION.zh-CN.md)
 

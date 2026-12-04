@@ -1,6 +1,8 @@
 # 快速安装：Claude Code、Codex、Antigravity、DeepSeek Harness
 
-当前实现：delegate 0.33.1；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
+当前实现：delegate 0.34.1；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
+
+持久排队、重复唤醒与定期回收使用独立用户级调度器。先旁路核对，再启用正式派发。[数据库选择、安装与回退](LIFECYCLE.zh-CN.md)。
 
 跨会话咨询需要 **AM 0.7.0+** 和 Delegate 0.33.0+。四个宿主在 PATH 上使用同一版本的 `am`，并指向同一个 AM store。用 `am where` 核对路径，用 `am work --help` 核对 `offer/discover/consult/notices`。[配置与示例](CONSULTATION.zh-CN.md)。
 只安装你需要的入口即可，不必装齐所有模型。Python 核心无需第三方包。

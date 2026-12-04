@@ -76,7 +76,7 @@ def check_child_launch(job: dict[str, Any]) -> None:
   loop = load(job["loop_id"])
   current = st.job(job["id"])
   if (loop["session_id"] != job["session_id"] or (loop.get("pending") or {}).get("key") != job.get("loop_launch_key")
-      or loop.get("requested") == "cancel" or current["status"] not in {"queued", "running"} or current.get("cancel_requested")):
+      or loop.get("requested") == "cancel" or current["status"] not in {"scheduled", "queued", "running"} or current.get("cancel_requested")):
     raise InterruptedError("Persistent child launch was cancelled or superseded; no new model request authorized")
 
 
@@ -392,7 +392,7 @@ def tick(loop_id: str) -> bool:
   if spent["unknown_attempts"] or (loop["token_budget"] and spent["tokens"]["processed_tokens"] >= loop["token_budget"]):
     event(loop_id, "blocked", "Unknown usage or token budget reached; no additional inference authorized")
     return False
-  if len(service.sweep_active()) >= st.config()["max_concurrency"]:
+  if not service.scheduler.policy(service.scheduler.config()) and len(service.sweep_active()) >= st.config()["max_concurrency"]:
     return True
   if current:
     loop = update(loop_id, cycle=loop["cycle"] + 1, attempt=1, previous_job=current["id"], current_job=None, pending=None)

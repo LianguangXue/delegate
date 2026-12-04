@@ -75,6 +75,9 @@ def exchange(session_id: str, action: str, payload: dict[str, Any], am_root: str
     raise ValueError("No AM store at the specified root")
   root = str(directory)
   try:
+    if action in {"publish","stage"} and st.read("scheduler-config.json") and isinstance(data.get("files"),list):
+      import retention
+      retention.register_am_source(root,data["files"])
     result = _call(root, action, data)
   except (OSError, ValueError, subprocess.SubprocessError) as exc:
     return {"ok":False,"error":str(exc)[:2000],"inference_started":False}

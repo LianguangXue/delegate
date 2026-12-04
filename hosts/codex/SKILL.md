@@ -176,3 +176,5 @@ blocking finish. For unconfirmed execution obtain host terminal evidence, then r
 with native_agent_id/evidence; never assert completion merely because a log is missing.
 Finish still requires completed plugin work and collected required results; incomplete
 accounting stays labeled incomplete and cannot justify cost-saving comparisons.
+
+On a configured durable executor, keep the queued attempt ID and logical task ID. Use the logical ID as resume_job with new instructions and a new request_id for an intentional wake; use delegate_job history to inspect attempts. Preserve a needed artifact with retain/pin before expiry.

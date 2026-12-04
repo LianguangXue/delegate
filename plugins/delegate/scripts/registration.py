@@ -24,6 +24,9 @@ def fingerprint(arguments: dict[str, Any]) -> str:
   contract = {k: v for k, v in arguments.items() if k not in {
     "request_id", "session_id", "capacity_wait_seconds", "notify", "await_completion", "rationale",
   }}
+  for key in ("durable","wake_mode"):
+    if contract.get(key) is None:
+      contract.pop(key,None)
   if contract.get("auto_extend") is None:
     contract.pop("auto_extend", None)  # Preserve signatures from before optional grants existed.
   contract["cwd"] = str(Path(contract["cwd"]).resolve())
@@ -65,6 +68,15 @@ def finish_locked(journal: dict[str, Any]) -> None:
       raise ValueError("Conflicting request_id registration; preserve journal for inspection")
     requests[request_id] = jid
     changed = True
+  if schedule := job.get("schedule"):
+    heads = state.setdefault("lifecycle_heads", {})
+    logical = schedule["logical_id"]
+    if heads.get(logical) not in {jid, schedule["parent_attempt"]}:
+      raise ValueError("Conflicting logical task head; preserve journal")
+    heads[logical] = jid
+    history = state.setdefault("lifecycle_attempts",{}).setdefault(logical,[])
+    if jid not in history:history.append(jid)
+    changed = True
   if jid not in state["jobs"]:
     state["jobs"].append(jid)
     changed = True
@@ -84,9 +96,10 @@ def finish_locked(journal: dict[str, Any]) -> None:
   if jid not in task["jobs"]:
     task["jobs"].append(jid)
     st.write("task-" + st.key(task["id"]) + ".json", task)
-  active = st.read("active.json", [])
+  index = "scheduler-inbox.json" if job.get("schedule") else "active.json"
+  active = st.read(index, [])
   if jid not in active:
-    st.write("active.json", active + [jid])
+    st.write(index, active + [jid])
   plan_id = job.get("plan_id")
   if plan_id:
     safe_plan = st.key(plan_id)
@@ -109,7 +122,7 @@ def recover_locked() -> None:
     # Pending is cleared before Popen in the normal path, so this interrupted
     # registration never launched inference. Do not leave a phantom active slot.
     job = st.job(jid)
-    if job["status"] == "queued" and not job.get("worker_identity"):
+    if job["status"] == "queued" and not job.get("worker_identity") and not job.get("schedule"):
       job.update(status="failed", error="Registration interrupted before worker launch", finished_at=time.time(),
                  inference_state="not_started", failure_kind="infrastructure")
       if job["provider"]["kind"] == "codex":
@@ -129,6 +142,9 @@ def commit_locked(job: dict[str, Any]) -> None:
   st.write(wal.name, {"job": job})
   pending = st.read("dispatch-pending.json", [])
   st.write("dispatch-pending.json", pending + [jid])
+  if job.get("schedule"):st.sync_root()
   finish_locked({"job": job})
+  if job.get("schedule"):st.sync_root()
   st.write("dispatch-pending.json", pending)
   wal.unlink(missing_ok=True)
+  if job.get("schedule"):st.sync_root()

@@ -33,6 +33,11 @@ def guard_resume(function: Callable) -> Callable:
   def wrapped(*args: Any, **kwargs: Any) -> Any:
     bound = inspect.signature(function).bind(*args, **kwargs)
     previous = bound.arguments.get("resume_job")
+    if isinstance(previous,str) and previous.startswith("l"):
+      previous = st.session(bound.arguments["session_id"]).get("lifecycle_heads",{}).get(previous)
+      if not previous:raise ValueError("Unknown logical task in this session")
+      bound.arguments["resume_job"] = previous
+      args,kwargs = bound.args,bound.kwargs
     record = st.job(previous) if previous else None
     if record and record.get("thread_id"):
       with guard(record["thread_id"]):

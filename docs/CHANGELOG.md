@@ -3,6 +3,16 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.34.1
+
+- Keep explicitly detached queued work bound to its original ledger after a normal parent Stop, and recover interrupted clean worktree removal from a verified intent.
+
+## delegate 0.34.0
+
+- Add opt-in durable admission with a registration outbox, transactional SQLite/PostgreSQL queue, per-node supervisors, account and host limits, and fenced worker startup.
+- Managed attempts share a stable logical task, can explicitly wake from verified native context or a checkpoint, and support staged, reference-aware retention.
+- Add scheduler shadow audit, drain, health and GC administration. See [deployment and recovery](LIFECYCLE.zh-CN.md).
+
 ## delegate 0.33.1
 
 - Admission prunes terminal jobs and reconciles crashed workers on the owning kernel. Verified orphan session members receive TERM and, if still running on a later sweep, KILL.

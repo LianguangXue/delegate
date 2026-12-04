@@ -606,6 +606,8 @@ def _run_ask(args: argparse.Namespace) -> int:
     call_kwargs["timeout_seconds"] = args.timeout_seconds
   if args.auto_extend is not None:
     call_kwargs["auto_extend"] = args.auto_extend
+  for key in ("durable","resume_job","wake_mode"):
+    if getattr(args,key) is not None:call_kwargs[key]=getattr(args,key)
   if args.request_id is not None:
     call_kwargs["request_id"] = args.request_id
   if args.work_item is not None:
@@ -630,7 +632,7 @@ def _run_ask(args: argparse.Namespace) -> int:
   res_agent = str(receipt.get("agent") or agent_name)
   res_model = str(receipt.get("model") or model)
   res_effort = str(receipt.get("effort") or effort)
-  coordinates = {k: public[k] for k in ("status", "agent", "model", "effort", "route_origin", "selection",
+  coordinates = {k: public[k] for k in ("logical_task_id","attempt_id","attempt_number","wake_mode","scheduler_phase","status", "agent", "model", "effort", "route_origin", "selection",
     "dispatch_state", "request_id", "next_action", "next_call", "completion") if k in public}
   coordinates.update(session_id=sid, job_id=job_id)
   initial = result_delivery.serialize(coordinates)
@@ -757,6 +759,9 @@ def parser() -> argparse.ArgumentParser:
   ask.add_argument("--capacity-wait-seconds", type=int, help="Wait in code for a free worker slot (0..86400)")
   ask.add_argument("--timeout-seconds", type=int, help="Total job time under configured limits")
   ask.add_argument("--auto-extend", type=json.loads, metavar="JSON", help="One-time Codex grant with seconds and max_observed_tokens")
+  ask.add_argument("--durable",action="store_true",default=None,help="Require a durable scheduler receipt")
+  ask.add_argument("--resume-job",help="Resume a retained job or logical task")
+  ask.add_argument("--wake-mode",choices=["auto","native","checkpoint"])
   ask.add_argument("--request-id", help="Stable ID for one submission; repeat it to recover the same job")
   ask.add_argument("--work-item", help="Stable work item shared by revisions")
   ask.add_argument("--review-of", help="Review a revised subject under the original job's work item")
@@ -814,6 +819,7 @@ def parser() -> argparse.ArgumentParser:
   sub.add_argument("--host", choices=["claude", *host_choices])
   sub = commands.add_parser("schema", help="Show the exact current tool input schema")
   sub.add_argument("tool", nargs="?")
+  commands.add_parser("scheduler", help="Durable queue, executor status and retention; use scheduler --help")
   sub = commands.add_parser("gc", help="Inspect or reclaim expired state; dry-run by default")
   sub.add_argument("--apply", action="store_true", help="Delete expired state, orphaned WAL files, and unused runtimes")
   sub.add_argument("--retention-days", type=int, default=14, help="Age in days before terminal artifacts expire")
@@ -826,6 +832,15 @@ def main(
   tool_list: Callable[[], list[dict[str, Any]]],
 ) -> int:
   """Run user commands with clear errors; never turn help/empty input into an MCP stream."""
+  if argv[:1]==["scheduler"]:
+    if os.environ.get("DELEGATE_WORKER"):
+      raise ValueError("Workers cannot administer the scheduler")
+    import scheduler_cli
+    try:
+      return scheduler_cli.main(argv[1:])
+    except Exception as exc:
+      print(json.dumps({"error":str(exc)}),file=sys.stderr)
+      return 2
   root = parser()
   if not argv or argv == ["help"]:
     root.print_help()
@@ -914,6 +929,7 @@ def main(
             raise ValueError("Job belongs to another session")
           if job["status"] in ACTIVE - {"orphaned"}:
             raise ValueError("Job is still active; use wait before requesting its full terminal report")
+          if job.get("retention_state")=="tombstone":raise ValueError("Full report expired")
           text = job.get("result") or ""
           sys.stdout.write(text)
           sys.stdout.flush()

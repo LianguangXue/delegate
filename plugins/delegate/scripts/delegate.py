@@ -150,8 +150,8 @@ def tool_list() -> list[dict[str, Any]]:
         "enum": capabilities.PERMISSION_CHOICES,
         "default": "auto",
         "description": (
-          "Subagent permission tier: auto, read-only, workspace-write, workspace-shell, "
-          "network-shell (cwd+networkAccess=true), or full-access (dangerFullAccess/unrestricted)."
+          "Worker permissions. "
+          "network-shell grants network access; full-access grants unrestricted filesystem access."
         ),
       }
     if "writable_roots" in properties:
@@ -165,7 +165,7 @@ def tool_list() -> list[dict[str, Any]]:
     if "network_access" in properties:
       properties["network_access"] = {
         "anyOf": [{"type": "null"}, {"type": "boolean"}],
-        "description": "Explicitly enable/disable sandbox network access (e.g. GitLab/HTTP/SSH).",
+        "description": "Explicit sandbox network grant.",
       }
     if "source_inputs_base" in properties:
       properties["source_inputs_base"] = {"anyOf": [{"type":"null"}, {"type":"string", "enum":["repo", "cwd"]}],
@@ -211,7 +211,7 @@ def tool_list() -> list[dict[str, Any]]:
         "type": "string",
         "enum": list(service._workflows()),
         "default": "auto",
-        "description": "Workflow preset (auto/dual-plan/copy-ux/backend-module/gate-review/bulk-cheap).",
+        "description": "Workflow and acceptance preset.",
       }
     if "blind_context" in properties:
       properties["blind_context"] = {
@@ -270,7 +270,7 @@ def tool_list() -> list[dict[str, Any]]:
                        "For intentional independent read-only opinions use distinct IDs and blind_context=true."}
     if name == "delegate_job":
       properties["action"] = {"type": "string", "default": "list", "enum": [
-        "list", "status", "result", "watch", "inspect", "runtime", "extend", "tell", "cancel", "detach", "archive", "verify"]}
+        "list", "status", "result", "watch", "inspect", "runtime", "extend", "tell", "cancel", "detach", "archive", "verify", "retain", "history"]}
       properties["verdict"] = {"type": "string", "enum": list(at.REPORT_VERDICTS),
         "description": "For verify only. accepted = usable report, needs-work = revise it, blocked = could not deliver. "
                        "subject_verdict separately describes the reviewed subject."}
