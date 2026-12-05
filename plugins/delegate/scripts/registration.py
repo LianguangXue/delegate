@@ -8,6 +8,7 @@ from pathlib import Path
 import time
 import attempts as at
 import storage as st
+import dispatch_metrics
 
 
 @contextmanager
@@ -40,6 +41,7 @@ def previous_submission(session_id: str, request_id: str, signature: str) -> dic
     jid = st.session(session_id).get("dispatch_requests", {}).get(request_id)
     if jid is None:
       return None
+    dispatch_metrics.pre_registration.set(False)
     job = st.read("job-" + st.key(jid) + ".json")
     if job is None:
       raise ValueError(f"request_id={request_id} was registered as {jid}; its record is no longer available")
@@ -140,6 +142,7 @@ def commit_locked(job: dict[str, Any]) -> None:
   jid = st.key(job["id"])
   wal = st.root() / ("dispatch-" + jid + ".json")
   st.write(wal.name, {"job": job})
+  dispatch_metrics.pre_registration.set(False)
   pending = st.read("dispatch-pending.json", [])
   st.write("dispatch-pending.json", pending + [jid])
   if job.get("schedule"):st.sync_root()

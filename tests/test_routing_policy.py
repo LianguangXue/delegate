@@ -78,6 +78,45 @@ class RoutingPolicyTests(unittest.TestCase):
     self.assertEqual((result["provider"], result["model"], result["effort"]), ("company", "deepseek-flash", "low"))
     self.assertFalse(result["assessment"]["requires_shell"])
 
+  def test_fast_trial_assigns_one_worker_per_item_and_respects_pins(self) -> None:
+    import hashlib
+    import itertools
+    import json
+    def item_for(percentile):
+      for i in itertools.count():
+        item = "trial-" + str(i)
+        seed = json.dumps(["bounded-fast-v1", self.task["id"], item])
+        if int.from_bytes(hashlib.sha256(seed.encode()).digest()[:8], "big") % 100 == percentile:
+          return item
+    profile = dict(FAST, kind="documentation")
+    repo = self._checkout()
+    kw = dict(task_profile=profile, category="docs", cwd=repo, estimated_main_tokens=200000, permissions="read-only")
+    left, right = item_for(0), item_for(50)
+    def plan(item, **extra):
+      return opt.plan("s", item, **{**kw, **extra})
+    control = plan(right)["route_comparison"]["experiment"]
+    fast = plan(left)["route_comparison"]["experiment"]
+    self.assertEqual((control["arm"],fast["arm"]), ("control","fast"))
+    self.assertEqual(fast["baseline"], control["baseline"])
+    self.assertEqual(fast["challenger"], control["challenger"])
+    self.assertNotEqual(fast["baseline"]["model"], fast["challenger"]["model"])
+    self.assertEqual(plan(left)["route_comparison"]["experiment"], fast)
+    for guard in ({"requested_model":"gpt-6.1-terra"}, {"requested_effort":"low"},
+                  {"task_profile":dict(profile, requires_shell=True)}, {"workflow":"copy-ux"}):
+      self.assertNotIn("experiment", plan(left, **guard).get("route_comparison", {}))
+    with patch("credentials.environment", return_value={}), patch("service.subprocess.Popen", return_value=Mock(pid=os.getpid())) as spawn:
+      args = dict(session_id="s", agent="auto", model="auto", effort="auto", task="Summarize the documentation",
+                  acceptance="List differences", rationale="Read-only", work_item=left, request_id="once", **kw)
+      first = service.run(**args)
+      duplicate = service.run(**args)
+      self.assertEqual(first["id"], duplicate["id"])
+      self.assertEqual(first["selection"]["experiment"], fast)
+      self.assertEqual(first["model"], fast["challenger"]["model"])
+      self.assertEqual(spawn.call_count, 1)
+    self.cfg["routing"]["fast_trial_percent"] = 0
+    st.write("config.json", self.cfg)
+    self.assertNotIn("experiment", plan(right)["route_comparison"])
+
   def test_preferred_model_is_not_lost_after_first_four_catalog_rows(self) -> None:
     rows = self.codex["models"]
     terra = next(r for r in rows if "terra" in r["model"])

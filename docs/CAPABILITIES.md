@@ -1,6 +1,6 @@
 # Supported surfaces and acceptance boundaries
 
-Delegate implementation: 0.34.1; optional am integration: 0.4.0+. Linux, Python 3.12+.
+Delegate implementation: 0.35.0; optional am integration: 0.4.0+. Linux, Python 3.12+.
 
 0.26.5 adds parent-selectable subagent `permissions` (`auto`, `read-only`, `workspace-write`,
 `workspace-shell`) on `delegate_run`, `delegate_plan`, and `delegate_loop` (`run_spec`),
@@ -106,3 +106,11 @@ Old records cannot recover argv that was never captured.
 acknowledgements. Dynamic deadline updates do not extend fixed per-RPC timeouts or
 revive an interrupted backend. Legacy live-control workers can remain unconfirmed;
 pre-control workers reject unsafe hot changes instead of pretending to apply them.
+
+### Wait and admission measurements
+
+AM's seven-day Delegate view counts external `delegate_job status/result` calls returning an active job, with separate counts for calls observed during a native wait. Initial waits requested inside `delegate_run`, managed waiters, hooks and terminal report paging are excluded. The view reports how many jobs have counters.
+
+Codex native waits save the latest start/end observations of cumulative noncached tokens and backend-reported model calls in `worker_wait`, retain the latest 32 completed pairs in `wait_meter_recent`, and sum measurable deltas in `wait_meter`. Delayed usage notifications can span a wait boundary. Missing, stale and reset counters yield unknown. A worker's own wait loop performs zero model calls; the backend's internal call count requires an explicit backend counter.
+
+The admission ledger keeps timestamps and reason categories for the latest 2,048 rejected public run invocations over seven days. Validation/policy errors, replans and exhausted capacity waits are reported separately. Retries count again. Identity checks made by the host before admission, successful reuse and already registered jobs are excluded. Missing records and a truncated sample are marked on the dashboard. Instrumentation is best effort during filesystem outages.

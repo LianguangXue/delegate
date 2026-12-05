@@ -39,7 +39,9 @@ class PeerExchangeTests(unittest.TestCase):
       rid=sent["result"]["id"]
       self.assertEqual(sent["wait_stdin"],{"session_id":"s"})
     with patch.dict(os.environ,{"DELEGATE_CALLER_HOST":"codex","CODEX_THREAD_ID":"native-test"}):
-      event=exchange.pending_notice(sid,st.session(sid))
+      # A slow/full AM CLI must never consume the foreground hook budget.
+      with patch("exchange._call", side_effect=AssertionError("full AM CLI on hook path")):
+        event=exchange.pending_notice(sid,st.session(sid))
       self.assertEqual(event["kind"],"question")
       self.assertNotIn("Which result?",json.dumps(event))
       req=delegate.dispatch(event["next_call"]["name"],event["next_call"]["arguments"])
@@ -55,6 +57,9 @@ class PeerExchangeTests(unittest.TestCase):
       self.assertIsNone(exchange.pending_notice("s",st.session("s")))
       reply=delegate.dispatch(sent["read_call"]["name"],sent["read_call"]["arguments"])
       self.assertEqual(reply["result"]["reply"],"See replay manifest")
+      self.assertNotIn("answer_read_at",reply["result"])
+      self.assertEqual(delegate.dispatch(reply["ack_call"]["name"],reply["ack_call"]["arguments"])["result"],
+                       {"id":rid, "kind":"answer", "acknowledged":True})
     self.assertEqual(st.session(sid)["jobs"],[])
 
   def test_inactive_sessions_do_not_start_am_and_spaces_in_wait_paths_are_quoted(self):
@@ -72,3 +77,51 @@ class PeerExchangeTests(unittest.TestCase):
       self.assertTrue(exchange.exchange("s","publish",{"id":"doc","project":"p","task_id":"task",
         "summary":"docs","evidence":"fixture","files":[str(file)]})["ok"])
       self.assertEqual(exchange.exchange("s","get",{"project":"p","id":"doc"})["result"]["artifacts"][0]["id"],"doc")
+
+  def test_lost_offer_receipt_keeps_the_root_for_future_safe_points(self):
+    import subprocess
+    invoke = exchange._call
+    def lose_receipt(root, action, payload):
+      invoke(root, action, payload)
+      raise subprocess.TimeoutExpired("am work", 15)
+
+    with patch.dict(os.environ, {"DELEGATE_CALLER_HOST":"claude","CLAUDE_SESSION_ID":"s"}):
+      with patch("exchange._call", side_effect=lose_receipt):
+        response = exchange.exchange("s", "offer", {"project":"p","subject":"test"}, str(self.root))
+      self.assertFalse(response["ok"])
+      self.assertIn(str(self.root), st.session("s")["consult_roots"])
+      peers = invoke(str(self.root), "discover", {"session_id":"other","project":"p"})
+      self.assertEqual(peers["peers"][0]["target_session"], "s")
+
+  def test_helper_startup_error_falls_back_with_remaining_budget(self):
+    import subprocess
+    with patch("exchange.subprocess.run", return_value=subprocess.CompletedProcess([],2,"","incompatible helper")), \
+         patch("exchange.time.monotonic", side_effect=[1, 2.5]), \
+         patch("exchange._call", return_value={"status":"waiting"}) as cli:
+      self.assertEqual(exchange._hook_notice(str(self.root), "s", 5), {"status":"waiting"})
+      cli.assert_called_once_with(str(self.root), "notices", {"session_id":"s"}, timeout=2.5)
+    with patch("exchange.subprocess.run", side_effect=subprocess.TimeoutExpired("helper",4)), \
+         patch("exchange.time.monotonic", side_effect=[1, 5.1]), patch("exchange._call") as cli:
+      self.assertEqual(exchange._hook_notice(str(self.root), "s", 5), {"status":"waiting"})
+      cli.assert_not_called()
+
+  def test_four_slow_roots_share_one_hook_budget_and_check_final_mailbox(self):
+    import subprocess
+    roots = [str(self.base / str(index)) for index in range(4)]
+    for root in roots:
+      (Path(root) / "work").mkdir(parents=True)
+      (Path(root) / "work/mail-s.json").write_text("[]")
+    for final_ready in (False, True):
+      calls = []
+      clock = [10.]
+      def probe(root, sid, deadline):
+        calls.append((root, deadline))
+        clock[0] = deadline
+        if root == roots[-1] and final_ready:
+          return {"status":"ready"}
+        raise subprocess.TimeoutExpired("slow helper", 1)
+      with patch("exchange.check_sender"), patch("exchange._hook_notice", side_effect=probe), \
+           patch("exchange.time.monotonic", side_effect=lambda:clock[0]):
+        event = exchange.pending_notice("s", {"consult_roots":roots})
+      self.assertEqual(event, {"status":"ready"} if final_ready else None)
+      self.assertEqual(calls, list(zip(roots, [11, 12, 13, 14])))

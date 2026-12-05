@@ -15,7 +15,8 @@ import time
 import storage as st
 from lifecycle import identity, stop_owned
 
-DEFAULTS = {"objective": st.DEFAULT_CONFIG["routing"]["objective"], "claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
+DEFAULTS = {"fast_trial_percent": st.DEFAULT_CONFIG["routing"]["fast_trial_percent"],
+            "objective": st.DEFAULT_CONFIG["routing"]["objective"], "claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
             "prefer_external_when_unknown": True}
 
 

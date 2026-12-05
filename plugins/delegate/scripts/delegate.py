@@ -16,6 +16,7 @@ if __name__ == "__main__":
   runtime_image.bootstrap()
 
 import service
+import dispatch_metrics
 import storage as st
 import budget
 import accounting
@@ -306,11 +307,42 @@ def dispatch(name: str, arguments: dict[str, Any]) -> Any:
             "parent_quota": service.quota(provider, session_id=arguments["session_id"]) if provider else {"status":"unknown"},
             "parent_token_meter": "unavailable; use native host metrics"}
   if name == "delegate_run":
-    if "agent" not in arguments:
-      service.qualify_implicit_route(arguments)
-    arguments = {"agent": "auto", "model": "auto", "effort": "auto", "rationale": "Route under current task policy",
+    marker = dispatch_metrics.pre_registration.set(True)
+    try:
+      return _run_tool(arguments)
+    except (TypeError, ValueError):
+      if dispatch_metrics.pre_registration.get():
+        dispatch_metrics.rejection("validation")
+      raise
+    finally:
+      dispatch_metrics.pre_registration.reset(marker)
+  if name == "delegate_job" and arguments.get("action") in {"status", "result"}:
+    snapshot = {}
+    marker = dispatch_metrics.poll_snapshot.set(snapshot)
+    try:
+      response = _tool_receipt(name, arguments, TOOL_FUNCTIONS[name](**arguments))
+      if (isinstance(response, dict) and snapshot and snapshot["status"] in service.ACTIVE
+          and (response.get("id"), response.get("status")) == (snapshot["id"], snapshot["status"])):
+        dispatch_metrics.poll(snapshot["id"], arguments["session_id"], arguments["action"], snapshot["waiting"])
+      return response
+    finally:
+      dispatch_metrics.poll_snapshot.reset(marker)
+  return _tool_receipt(name, arguments, TOOL_FUNCTIONS[name](**arguments))
+
+
+def _run_tool(arguments: dict[str, Any]) -> Any:
+  name = "delegate_run"
+  if "agent" not in arguments:
+    service.qualify_implicit_route(arguments)
+  arguments = {"agent": "auto", "model": "auto", "effort": "auto", "rationale": "Route under current task policy",
                  **arguments}
   value = TOOL_FUNCTIONS[name](**arguments)
+  if isinstance(value, dict) and value.get("dispatch_state") == "not_created" and value.get("action") in {"wait_capacity", "replan"}:
+    dispatch_metrics.rejection(value["action"])
+  return _tool_receipt(name, arguments, value)
+
+
+def _tool_receipt(name: str, arguments: dict[str, Any], value: Any) -> Any:
   action = arguments.get("action", "list")
   if (isinstance(value, dict) and value.get("id") and value.get("status") and not arguments.get("detail")
       and (name == "delegate_run" and not value.get("result_view") and "result" not in value

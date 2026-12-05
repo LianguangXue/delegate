@@ -131,6 +131,41 @@ class ProgressMonitor:
     self.last = sample
 
 
+def meter_sample(job: dict[str, Any]) -> dict[str, Any]:
+  """Sample explicit backend counters; a token update is not a model invocation."""
+  usage = job.get("usage_delta") or {}
+  inp, cached, out = (usage.get(k) for k in ("inputTokens", "cachedInputTokens", "outputTokens"))
+  noncached = None
+  if all(type(v) is int and v >= 0 for v in (inp, cached, out)) and inp >= cached:
+    noncached = inp - cached + out
+  calls = usage.get("modelCalls")
+  return {"noncached_tokens": noncached, "model_calls": calls if type(calls) is int and calls >= 0 else None,
+          "usage_observed_at": job.get("usage_observed_at")}
+
+
+def close_wait_meter(current: dict[str, Any]) -> None:
+  """Attach boundary snapshots to the wait and aggregate only monotonic observed deltas."""
+  wait = current["worker_wait"]
+  start, end = wait.get("meter_start", {}), meter_sample(current)
+  wait["meter_end"] = end
+  totals = current.setdefault("wait_meter", {"finished": 0})
+  totals["finished"] += 1
+  for key in ("noncached_tokens", "model_calls"):
+    a, b = start.get(key), end[key]
+    # Identical observation timestamps are one stale sample, not a measured zero.
+    first, last = start.get("usage_observed_at"), end.get("usage_observed_at")
+    measured = (a is not None and b is not None and b >= a and isinstance(first, (int, float))
+                and isinstance(last, (int, float)) and last > first)
+    wait[key + "_delta"] = b - a if measured else None
+    if measured:
+      totals[key] = totals.get(key, 0) + b - a
+      totals[key + "_windows"] = totals.get(key + "_windows", 0) + 1
+  recent = current.setdefault("wait_meter_recent", [])
+  recent.append({key: wait.get(key) for key in ("started_at", "finished_at", "meter_start", "meter_end",
+                                                "noncached_tokens_delta", "model_calls_delta")})
+  del recent[:-32]
+
+
 class Waiter:
   """Own at most one asynchronous condition wait; never start another inference turn."""
 
@@ -197,6 +232,7 @@ class Waiter:
       updates["wait_checkpoint"] = checkpoint
     if parent_progress or names.get("progress_file"):
       wait["progress_file"] = parent_progress or names["progress_file"]
+    wait["meter_start"] = meter_sample(st.job(self.job["id"]))
     st.update_job(self.job["id"], **updates)
     self.thread = threading.Thread(target=self._wait, args=(message["id"], target, process, seconds,
                                   None if parent_progress else names.get("progress_file")), daemon=True)
@@ -239,6 +275,7 @@ class Waiter:
     with st.locked():
       current = st.job(job_id)
       current["worker_wait"] = {**current["worker_wait"], **result, "finished_at": time.time()}
+      close_wait_meter(current)
       current["worker_wait_total_seconds"] = round(current.get("worker_wait_total_seconds", 0) + result["elapsed_seconds"], 1)
       st.write("job-" + st.key(job_id) + ".json", current)
     self.results.put((request_id, {"success": success,

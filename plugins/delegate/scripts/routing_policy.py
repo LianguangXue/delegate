@@ -119,7 +119,7 @@ def lightweight_read(profile: dict[str, Any] | None, workflow: str, sensitive: b
 
 
 def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: bool = False,
-           objective: str = "parent-work") -> tuple[dict[str, Any], dict[str, Any]]:
+           objective: str = "parent-work", trial_bucket: int | None = None, trial_percent: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
   """Choose among eligible routes without letting family preference hide cost or quota alternatives."""
   band = 1 + SELECTION_POLICY["cost_band_percent"] / 100
   pool = candidates
@@ -151,6 +151,23 @@ def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: b
     return (key[0], int(read_pilot and not has_inline and not surplus), *key[1:])
   has_inline = any(c["action"] == "main" for c in close)
   chosen = min(close, key=ranks)
+  experiment = {}
+  if read_pilot and trial_bucket is not None and trial_percent and chosen["action"] == "delegate":
+    # Both arms require the very same feasible choice; preserve inline, quota and work ceilings.
+    challengers = [c for c in close if c["action"] == "delegate"
+      and c.get("model_family") in {"terra", "deepseek-flash"}
+      and c.get("model_family") != chosen.get("model_family")
+      and c["capability_tier"] <= chosen["capability_tier"]
+      and c.get("permissions") == chosen.get("permissions") == "read-only"]
+    if challengers:
+      fast = min(challengers, key=ranks)
+      arm = "fast" if trial_bucket < trial_percent else "control"
+      def route(row: dict[str, Any]) -> dict[str, Any]:
+        return {k: row[k] for k in ("agent", "provider", "model", "effort")}
+      experiment = {"name": "bounded-fast-v1", "arm": arm, "percent": trial_percent,
+                    "baseline": route(chosen), "challenger": route(fast)}
+      if arm == "fast":
+        chosen = fast
   # Keep the nearest alternative from another backend when one is eligible.
   # The same ceiling and quota decision must apply to the explanation as to the winner.
   alternatives = [c for c in candidates if c is not chosen]
@@ -186,7 +203,9 @@ def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: b
     "parent_call_ceiling": round(calls_ceiling, 2) if calls_ceiling is not None else None,
     "parent_token_ceiling": round(parent_ceiling) if parent_ceiling is not None else None,
     "eligible_candidates": len(candidates), "within_cost_band": len(close) + len(deferred),
-    "alternative": alternate, "deciding_factor": reason,
+    **({"experiment": experiment} if experiment else {}),
+    "alternative": alternate, "deciding_factor": ("bounded fast-route trial within eligible work and quota bands"
+      if experiment.get("arm") == "fast" else reason),
     "deferred_low_headroom": sorted({c.get("provider", "main") for c in deferred}),
     "minimum_expected_tokens": best, "expected_token_ceiling": round(ceiling),
     "quota_units": "remaining percentages are headroom signals, not comparable paid credits or token prices"}

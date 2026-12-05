@@ -25,6 +25,7 @@ import credentials
 import accounting
 import optimizer
 import registration
+import dispatch_metrics
 import scheduler
 import retention
 import commits
@@ -442,6 +443,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
   routing = {**budget.DEFAULTS, **cfg.get("routing", {})}
   if set(routing) - set(budget.DEFAULTS) or type(routing["prefer_external_when_unknown"]) is not bool:
     raise ValueError("Invalid routing policy")
+  if type(routing["fast_trial_percent"]) is not int or not 0 <= routing["fast_trial_percent"] <= 25:
+    raise ValueError("routing.fast_trial_percent must be an integer from 0 to 25")
   if routing["objective"] not in ("parent-work", "total-work"):
     raise ValueError("routing.objective must be parent-work or total-work")
   low, critical = routing["claude_low_remaining_percent"], routing["claude_critical_remaining_percent"]
@@ -1287,6 +1290,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     workflow = selection_plan["workflow"]
   if workflow == "auto" and previous:
     workflow = previous.get("workflow", "auto")
+  planning_workflow = workflow
   if agent == "auto":
     workflow = advisory.effective_workflow(workflow, task, task_profile or (previous or {}).get("task_profile"),
                                            [*required_files, *output_files], blind_context=blind_context, review_gate=review_gate)
@@ -1421,7 +1425,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       execution_profile=execution_profile, task_profile=task_profile, cwd=str(workdir),
       required_files=required_files, output_files=output_files, escalate=escalate,
       permissions=permissions, writable_roots=norm_roots, network_access=net_req,
-      workflow=workflow, blind_context=blind_context, review_gate=review_gate,
+      workflow=planning_workflow, blind_context=blind_context, review_gate=review_gate,
       estimated_lines=estimated_lines, requested_model=model, requested_effort=effort,
       task_hint=task, progress_file=progress_file, request_id=request_id if independent else None, resume_job=resume_job,
       auto_extend=auto_extend,
@@ -1629,7 +1633,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   job_category = _job_category(category, classification, previous, parent_task, task_profile, workflow)
   if previous and workflow == "auto" and previous.get("workflow"):
     workflow = previous["workflow"]
-  value = {"execution_environment": execution, "runtime_image": image, "inference_state": "not_started",
+  value = {"parent_polls": {"status": 0, "result": 0, "during_native_wait": 0},
+           "execution_environment": execution, "runtime_image": image, "inference_state": "not_started",
            "worker_wait_supported": previous.get("worker_wait_supported", False) if previous else True,
            "worker_wait_checkpoint_supported": previous.get("worker_wait_checkpoint_supported", False) if previous else True,
            "delegate_version": runtime_image.VERSION, "required_files": required_files, "output_files": output_files,
@@ -1782,6 +1787,7 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
             "reason":"Full report expired; this attempt cannot be resumed"}
   if action == "status":
     status = summary(value)
+    dispatch_metrics.capture_poll(value)
     if followup := result_delivery.review_followup(value):
       status["review_followup"] = followup
     return status
@@ -1859,6 +1865,7 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
     while value["status"] in ACTIVE and value["status"] != "orphaned" and time.monotonic() < deadline:
       time.sleep(min(1, max(0, deadline - time.monotonic())))
       value = reconcile(job_id)
+    dispatch_metrics.capture_poll(value)
     anti_polling = False
     if value["status"] in ACTIVE - {"orphaned"} and wait_seconds:
       with st.locked():

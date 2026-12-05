@@ -3,6 +3,11 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.0
+
+- Improve peer notice delivery and surface pending parent actions with AM 0.8.0.
+- Measure bounded automatic routing trials, native wait observations and dispatch rejections in seven-day analytics.
+
 ## delegate 0.34.1
 
 - Keep explicitly detached queued work bound to its original ledger after a normal parent Stop, and recover interrupted clean worktree removal from a verified intent.

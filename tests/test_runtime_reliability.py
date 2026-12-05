@@ -13,6 +13,8 @@ import unittest
 SCRIPTS = Path(__file__).resolve().parents[1] / "plugins/delegate/scripts"
 sys.path.insert(0, str(SCRIPTS))
 import codex_rpc
+import dispatch_metrics
+import delegate
 import diagnostics
 import lifecycle
 import runtime
@@ -39,6 +41,58 @@ class ReliabilityTests(unittest.TestCase):
   def tearDown(self) -> None:
     self.env.stop()
     self.temp.cleanup()
+
+  def test_native_wait_observation_distinguishes_missing_zero_and_counter_reset(self):
+    job = {"usage_delta": {"inputTokens": 100, "cachedInputTokens": 90, "outputTokens": 2},
+           "usage_observed_at": 10}
+    job["worker_wait"] = {"meter_start": worker_wait.meter_sample(job)}
+    worker_wait.close_wait_meter(job)
+    self.assertIsNone(job["worker_wait"]["noncached_tokens_delta"])
+    job["usage_observed_at"] = 11
+    worker_wait.close_wait_meter(job)
+    self.assertEqual(job["worker_wait"]["noncached_tokens_delta"], 0)
+    self.assertIsNone(job["worker_wait"]["model_calls_delta"])
+    job["usage_delta"]["outputTokens"] = 5
+    worker_wait.close_wait_meter(job)
+    self.assertEqual(job["wait_meter"]["noncached_tokens"], 3)
+    job["usage_delta"]["inputTokens"] = 4
+    worker_wait.close_wait_meter(job)
+    self.assertEqual(job["wait_meter"]["noncached_tokens_windows"], 2)
+    for _ in range(35):
+      worker_wait.close_wait_meter(job)
+    self.assertEqual(len(job["wait_meter_recent"]), 32)
+    self.assertEqual(job["wait_meter"]["finished"], 39)
+
+  def test_rejections_are_counted_only_before_public_tool_registration(self):
+    with patch.object(delegate.hosts, "check"), patch.dict(delegate.TOOL_FUNCTIONS, {"delegate_run": Mock(side_effect=ValueError("private"))}):
+      with self.assertRaisesRegex(ValueError, "private"):
+        delegate.dispatch("delegate_run", {"agent": "x"})
+    def post_registration(**kwargs):
+      dispatch_metrics.pre_registration.set(False)
+      raise ValueError("after creation")
+    with patch.object(delegate.hosts, "check"), patch.dict(delegate.TOOL_FUNCTIONS, {"delegate_run": post_registration}):
+      with self.assertRaisesRegex(ValueError, "after creation"):
+        delegate.dispatch("delegate_run", {"agent": "x"})
+    with patch.object(delegate.hosts, "check", side_effect=ValueError("unauthorized")), self.assertRaisesRegex(ValueError, "unauthorized"):
+      delegate.dispatch("delegate_run", {"agent": "x"})
+    rows = st.read("dispatch-rejections.json")["events"]
+    self.assertEqual([r[1] for r in rows], ["validation"])
+    self.assertNotIn("private", str(rows))
+
+  def test_only_owned_external_polls_recorded_even_if_worker_finishes(self):
+    counts = {"status": 0, "result": 0, "during_native_wait": 0}
+    st.update_job("jfixture", worker_wait={"state": "waiting"}, parent_polls=counts)
+    dispatch_metrics.poll("jfixture", "wrong", "status", True)
+    def serve(**kwargs):
+      dispatch_metrics.capture_poll(st.job("jfixture"))
+      st.update_job("jfixture", worker_wait={"state": "completed"}, result="final", status="completed")
+      return {"id": "jfixture", "status": "running"}
+    with patch.object(delegate.hosts, "check"), patch.dict(delegate.TOOL_FUNCTIONS, {"delegate_job": serve}):
+      for _ in range(2):
+        delegate.dispatch("delegate_job", {"action": "result", "job_id": "jfixture", "session_id": "s"})
+    job = st.job("jfixture")
+    self.assertEqual(job["parent_polls"], {"status": 0, "result": 1, "during_native_wait": 1})
+    self.assertEqual((job["status"], job["result"]), ("completed", "final"))
 
   def fake(self, script: str) -> Path:
     path = self.root / "fake-codex"

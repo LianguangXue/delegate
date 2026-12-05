@@ -571,6 +571,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   task_profile = policy.normalize(task_profile)
   if complexity == "auto":
     complexity = ""
+  automatic_workflow = workflow == "auto"
   workflow = advisory.effective_workflow(workflow, task_hint or (task_profile or {}).get("reason", "") or category or work_item,
                                          task_profile, [*(required_files or []), *(output_files or [])],
                                          blind_context=blind_context, review_gate=review_gate)
@@ -989,7 +990,14 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   read_pilot = (not metered_extension and operation == "read" and task["complexity"] != "complex" and not escalate and not shell and not any(capabilities.normalize(requirements).values())
                 and not norm_roots and not net_req and execution_profile in {"auto", "sandboxed"}
                 and policy.lightweight_read(task_profile, workflow, sensitive_scope))
-  selected, selection_policy = policy.select(candidates, desired_tier, read_pilot=read_pilot, objective=objective)
+  trial_bucket = None
+  if (read_pilot and automatic_workflow and task_profile and not work_jobs and not resume_job
+      and not blind_context and not effective_review_gate and workflow in {"auto", "bulk-cheap", "copy-ux"}
+      and requested_model == requested_effort == "auto"):
+    identity = json.dumps(["bounded-fast-v1", task["id"], work_item], ensure_ascii=True)
+    trial_bucket = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % 100
+  selected, selection_policy = policy.select(candidates, desired_tier, read_pilot=read_pilot, objective=objective,
+    trial_bucket=trial_bucket, trial_percent=cfg["routing"]["fast_trial_percent"])
   alternative = selection_policy["alternative"]
   reason = f"{selected.get('agent', 'main')} ({selected.get('model') or 'parent model'}): {selection_policy['deciding_factor']}"
   if alternative:
@@ -1011,6 +1019,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
                     parent_estimate_source=selected["parent_estimate_source"], funding=selected.get("funding"))
   if read_pilot:
     comparison["pilot"] = "bounded-read"
+  if "experiment" in selection_policy:
+    comparison["experiment"] = selection_policy["experiment"]
   result = {**selected, "id": "p" + uuid.uuid4().hex[:16], "session_id": session_id, "task_id": task["id"],
             "cwd": cwd, "required_files": required_files, "output_files": output_files,
             "assessment": assessment, "advisory": adv_rec, "workflow": workflow,
