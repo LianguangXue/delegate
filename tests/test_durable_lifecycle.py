@@ -183,6 +183,11 @@ class DurableTests(unittest.TestCase):
         "thread": {"id": "fixture-thread", "threadSource": "claude_delegate"}
       }
       self.assertEqual(scheduler.restore_kind(prior, "native", retention.windows(prior, self.cfg)), "native")
+    with patch.dict(os.environ, {"CODEX_HOME": str(st.root() / "different-profile")}), patch("codex_rpc.CodexRPC") as rpc:
+      self.assertEqual(scheduler.restore_kind(prior, "auto", retention.windows(prior, self.cfg)), "checkpoint")
+      with self.assertRaisesRegex(ValueError, "cannot be verified"):
+        scheduler.restore_kind(prior, "native", retention.windows(prior, self.cfg))
+      rpc.assert_not_called()
     with self.assertRaisesRegex(ValueError, "cannot be verified"):
       scheduler.restore_kind(prior, "native", {"wake_until": 0})
 

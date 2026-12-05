@@ -723,7 +723,7 @@ def main() -> None:
   if ((cli_frontend and (not arguments or arguments[0] not in internal)) or
       (arguments and arguments[0] in {
         "call", "wait", "loop-wait", "--help", "-h", "help", "--version",
-        "result", "verify", "status", "doctor", "schema", "gc", "advise", "ask",
+        "result", "verify", "status", "doctor", "schema", "gc", "history-repair", "advise", "ask",
       })):
     import cli
     sys.exit(cli.main(arguments, dispatch, tool_list))

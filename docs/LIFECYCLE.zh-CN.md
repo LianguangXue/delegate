@@ -30,3 +30,10 @@ delegate-agent scheduler mode active
 `delegate-agent scheduler gc` 只预览本节点一批到期候选和保留原因。检查无误后 `scheduler automatic-gc on` 对新托管任务每小时执行小批量清理，`off` 关闭；`scheduler gc --apply` 显式执行一批。登记全部用于发布证据的 AM store（可重复 `--am-root`）；其他外部引用应先 pin。开放账本、对照案例、持久 loop、未收取的必需结果、关联 AM handoff、仍在使用的检查点、被配置 AM store 引用的证据和未交付 worktree 改动将保留。检查 Git 锁、独立 worktree 注册、未跟踪及忽略文件，分离 HEAD 的提交须仍可从源 HEAD 到达。普通 `delegate-agent gc` 继续管理旧记录。新策略不会批量导入并删除历史任务。
 
 回退时先 `scheduler automatic-gc off`，再 `scheduler mode drain`，等待已登记工作结束后 `scheduler mode shadow`。保留原数据库和状态根供审计。用户服务通过 `systemctl --user status delegate-scheduler` 检查；重启只更换主管，活跃 worker 由原主机核实。宿主离线时通知可在会话恢复后取回。
+
+### 修复原生对话列表
+
+任务报告、验收与宿主的活动对话列表分别保留。调度器在后台分批检查本机终态任务，对仍能证明 Delegate 所有权的会话重试归档。共享盘或另一个会话仍在使用对话时会推迟。等待和归档不调用模型。
+`delegate-agent history-repair` 预览最近 30 个保留任务；`--tasks 1000` 覆盖保留索引，`--job JOB` 可重复指定。检查回执后加 `--apply` 执行同一范围，输出列出候选、已归档和推迟原因。此操作保留报告、检查点和私人对话数据；普通 GC 仍遵循独立的保留期。
+
+Codex 使用原生归档 API 并回读相同线程 ID。Claude/DeepSeek 使用实际 CLI 配置目录，以独占会话 ID、工作目录和首轮任务证据定位；遇到后续人工使用时保留。AGY 在原生会话锁内设置归档标记，并将经过核对的数据库及伴随文件移入私有归档，使其退出活动列表。显式原生续跑可恢复原文件；持久调度继续按既有策略选择检查点。托管任务的私有归档沿用保留期，未收取、仍有引用或身份不符时推迟过期清理。

@@ -25,7 +25,7 @@ def _sync(session_id: str, scope: str = "") -> dict[str, Any]:
     for jid in selected[-100:]:
       safe_jid = st.key(jid)
       j = st.job(safe_jid)
-      archive = j.get("cli_session") or j.get("codex_session") or {}
+      archive = j.get("agy_session") or j.get("cli_session") or j.get("codex_session") or {}
       archive = archive if isinstance(archive, dict) else {}
       jobs.append({k: j.get(k) for k in ("id", "task_id", "work_item", "status", "model", "effort", "permissions",
         "failure_kind", "review", "review_evidence", "collected_at", "source_cwd", "cwd", "base_commit", "resume_job",

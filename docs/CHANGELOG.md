@@ -3,6 +3,10 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.1
+
+- Archive worker conversations after the backend stops, retain receipts, and retry interrupted archives with the scheduler or `delegate-agent history-repair`.
+
 ## delegate 0.35.0
 
 - Improve peer notice delivery and surface pending parent actions with AM 0.8.0.

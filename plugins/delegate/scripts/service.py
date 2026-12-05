@@ -644,7 +644,7 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
     "workflow", "blind_context", "review_gate", "estimated_lines", "blind_context_warning",
     "created_at", "finished_at", "cwd", "source_cwd", "thread_id", "turn_id", "error", "result",
     "report_source", "trace_message_count", "trace_storage_failed", "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
-    "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "allow_commit",
+    "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "agy_session", "allow_commit",
     "git_commit", "runtime_image", "timeout_warning", "auto_extend", "auto_extension", "runtime_stop_detail", "workspace_setup", "recovery",
     "await_completion", "delivery_check", "execution_environment", "selection", "source_inputs",
     "source_snapshot", "task_profile", "task_assessment", "worker_wait", "worker_wait_total_seconds",
@@ -1612,10 +1612,15 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     # A manual cleanup can orphan an older attempt no longer in active.json.
     # The per-thread guard spans this check and registration of the new job.
     siblings = []
-    for sibling_id in st.session(session_id)["jobs"]:
-      sibling = st.job(sibling_id)
-      if sibling.get("thread_id") != previous["thread_id"]:
+    active_ids = set(st.read("active.json", []))
+    for sibling_id in dict.fromkeys([resume_job, *st.session(session_id)["jobs"], *active_ids]):
+      sibling = st.read("job-" + st.key(sibling_id) + ".json")
+      if sibling is None and sibling_id in active_ids:
+        raise ValueError("Active job record missing; backend cleanup is unconfirmed")
+      if sibling is None or sibling.get("thread_id") != previous["thread_id"]:
         continue
+      if sibling.get("session_id") != session_id:
+        raise ValueError("Conflicting backend thread owner; resume is blocked")
       siblings.append(sibling)
       sibling = reconcile(sibling_id)
       if sibling["status"] in ACTIVE or has_active_group(sibling):

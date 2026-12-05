@@ -2,7 +2,9 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.35.0. Activation is configurable; new installations default off.
+Version 0.35.1. Activation is configurable; new installations default off.
+
+Finished worker conversations are archived separately from the task report. Preview interrupted or historical cleanup with `delegate-agent history-repair`. [Conversation repair](docs/LIFECYCLE.zh-CN.md#修复原生对话列表)
 
 For admission that survives a parent disconnect, deploy the durable scheduler. Local SQLite and PostgreSQL share the attempt lifecycle and 7/30/90-day retention policy. [Scheduler setup, wake and recovery](docs/LIFECYCLE.zh-CN.md)
 

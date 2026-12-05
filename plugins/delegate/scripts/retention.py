@@ -321,42 +321,58 @@ def register_am_source(store: str, paths: list[str]) -> None:
 
 def retire_history(j: dict, cfg: dict, refs: set[str], apply: bool, now: float) -> str:
   """Remove only a journal-owned, private CLI archive with no other warm consumers."""
-  if j.get("provider", {}).get("kind") not in {"claude", "anthropic"} or not j.get("thread_id"):
+  kind = j.get("provider", {}).get("kind")
+  if kind not in {"claude", "anthropic", "antigravity"} or not j.get("thread_id"):
     return ""
   tid = st.key(j["thread_id"])
-  journal_file = st.root() / ("cli-history-" + tid + ".json")
+  store = "agy" if kind == "antigravity" else "cli"
+  journal_file = st.root() / (store + "-history-" + tid + ".json")
   journal = st.read(journal_file.name)
-  base = st.root() / "history-archive" / "cli" / tid
+  base = st.root() / "history-archive" / store / tid
   if not journal:
     return "unverified private CLI history" if base.exists() else ""
   if (
     journal.get("session_id") != j["session_id"]
     or journal.get("thread_id") != tid
     or journal.get("status") != "archived"
-    or base != base.resolve()
+    or journal_file.is_symlink() or base != base.resolve()
     or str(journal_file.resolve()) in refs
   ):
     return "unverified or referenced CLI history"
   for jid in st.session(j["session_id"])["jobs"]:
     if jid == j["id"]:
       continue
-    other = st.job(jid)
+    other = st.read("job-" + st.key(jid) + ".json")
+    if other is None:
+      if jid in st.read("active.json", []):
+        return "active attempt record missing"
+      continue
     if other.get("thread_id") == tid and (
       not other.get("schedule") or protected(other, refs) or now < windows(other, cfg)["archive_until"]
     ):
       return "native history is shared with a retained attempt"
-  entries = [Path(e["archive"]) for e in journal.get("entries", [])]
-  if not entries or any(
-    p.parent != base or p.name not in (tid, tid + ".jsonl") or p.is_symlink() for p in entries
-  ):
-    return "unexpected CLI archive inventory"
+  if store == "agy":
+    from agy_history import _SUFFIXES
+    files = journal.get("files")
+    if not isinstance(files, dict) or not set(files) <= set(_SUFFIXES) or not {".db", ".pb"}.intersection(files):
+      return "unexpected AGY archive inventory"
+    identities = {tid + suffix: ident for suffix, ident in files.items()}
+    entries = [base / name for name in identities]
+    if any(p.is_symlink() or (p.exists() and not p.is_file()) for p in entries):
+      return "unexpected AGY archive file"
+  else:
+    identities = journal.get("retention_identities", {})
+    entries = [Path(e["archive"]) for e in journal.get("entries", [])]
+    if not entries or any(
+      p.parent != base or p.name not in (tid, tid + ".jsonl") or p.is_symlink() for p in entries
+    ):
+      return "unexpected CLI archive inventory"
   if any(str(p) in refs or any(Path(r).is_relative_to(p) for r in refs) for p in entries):
     return "AM references private CLI history"
   if base.exists() and any(p not in entries for p in base.iterdir()):
     return "untracked CLI archive entries"
   if any(p.is_dir() and any(p.iterdir()) for p in entries):
     return "nonempty CLI companion requires inspection"
-  identities = journal.get("retention_identities", {})
   for p in entries:
     if p.exists():
       info = p.lstat()
@@ -448,7 +464,8 @@ def collect(db: Ledger, cfg: dict, *, apply: bool = False, now: float | None = N
           "archived": ("tombstone", "archive_until"),
           "tombstone": ("purged", "forget_at"),
         }[row["state"]]
-        hold = protected(j, refs)
+        from history_repair import pending_receipt
+        hold = "native conversation archive pending" if pending_receipt(j) else protected(j, refs)
         if not hold and now < windows(j, cfg)[deadline]:
           hold = "retention extended"
         if not hold and target == "tombstone":

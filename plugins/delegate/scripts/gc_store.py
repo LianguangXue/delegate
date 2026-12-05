@@ -153,7 +153,8 @@ def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, 
       stamp = record.get("finished_at") or record.get("updated_at") or record.get("created_at") or mtime
       uncollected = record.get("await_completion", True) and not record.get("collected_at")
       is_live = bool(record.get("schedule")) or jid in protected_jobs or record.get("status") in ACTIVE or uncollected or float(stamp) >= cutoff
-      if is_live:
+      from history_repair import pending_receipt
+      if is_live or pending_receipt(record):
         digest = (record.get("runtime_image") or {}).get("digest")
         if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest):
           protected_digests.add(digest)

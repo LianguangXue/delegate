@@ -271,7 +271,7 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
       break
     offset = max(offset, hi)
   result = {k: job[k] for k in ("id", "session_id", "status", "agent", "provider_name", "model", "effort", "review",
-    "work_item", "task_id", "review_of", "review_round_number", "subject_verdict", "route_origin", "report_source", "trace_message_count", "codex_session", "cli_session") if k in job}
+    "work_item", "task_id", "review_of", "review_round_number", "subject_verdict", "route_origin", "report_source", "trace_message_count", "codex_session", "cli_session", "agy_session") if k in job}
   result.update(result_view="receipt", result_text_included=False, result_unchanged=unchanged,
     result_total_chars=len(text), result_sha256=digest, result_delivery_complete=complete,
     next_result_call=next_call(job, offset if offset < len(text) else 0, digest) if not complete else None,

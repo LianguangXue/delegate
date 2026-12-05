@@ -210,6 +210,7 @@ def restore_kind(prior: dict, mode: str, limits: dict) -> str:
     from codex_rpc import CodexRPC
 
     try:
+      thread_cleanup.profile(prior)
       with CodexRPC(prior["provider"]["command"]) as rpc:
         info = rpc.call("thread/read", {"threadId": prior["thread_id"]}, timeout=15)["thread"]
         native = info.get("id") == prior["thread_id"] and thread_cleanup.ownership(
@@ -670,7 +671,8 @@ def serve() -> None:
     if cfg["mode"] in {"active", "drain"}:
       guard(cfg, True)
     db = Ledger(cfg)
-    last_gc = last_beat = 0.0
+    last_gc = last_beat = last_repair = 0.0
+    repair_worker = None
     try:
       while True:
         current = config()
@@ -692,6 +694,11 @@ def serve() -> None:
             },
           )
           last_beat = now
+        if (current["mode"] != "shadow" and now - last_repair >= 60
+            and (repair_worker is None or not repair_worker.is_alive())):
+          import history_repair
+          repair_worker = history_repair.start(node)
+          last_repair = now
         if current.get("automatic_gc") and current["mode"] != "shadow" and now - last_gc >= 3600:
           import retention
 

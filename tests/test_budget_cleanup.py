@@ -125,9 +125,9 @@ class BudgetTests(unittest.TestCase):
 class ArchiveTests(unittest.TestCase):
   def setUp(self) -> None:
     self.temp = tempfile.TemporaryDirectory(prefix="delegate-archive-")
-    self.env = patch.dict(os.environ, {"DELEGATE_STATE_DIR": self.temp.name})
+    self.env = patch.dict(os.environ, {"DELEGATE_STATE_DIR": self.temp.name, "CODEX_HOME": "/home/codex"})
     self.env.start()
-    self.value = {"id": "j1", "session_id": "s1", "thread_id": "thread1", "status": "completed",
+    self.value = {"id": "j1", "session_id": "s1", "thread_id": "thread1", "status": "completed", "finished_at": 100.0,
                   "provider": {"kind": "codex", "command": "codex"}, "result": "preserve me"}
     st.write("job-j1.json", self.value)
     st.save_session("s1", {"mode": "off", "jobs": ["j1"]})
@@ -140,14 +140,14 @@ class ArchiveTests(unittest.TestCase):
     with patch("thread_cleanup.CodexRPC") as cls:
       rpc = cls.return_value.__enter__.return_value
       rpc.call.side_effect = [
-        {"thread": {"originator": "claude_delegate", "path": "/home/codex/sessions/t.jsonl", "status": {"type": "notLoaded"}}}, {},
-        {"thread": {"path": "/home/codex/archived_sessions/t.jsonl"}}]
+        {"thread": {"id": "thread1", "updatedAt": 100, "originator": "claude_delegate", "path": "/home/codex/sessions/t.jsonl", "status": {"type": "notLoaded"}}}, {},
+        {"thread": {"id": "thread1", "path": "/home/codex/archived_sessions/t.jsonl"}}]
       receipt = thread_cleanup.archive("j1")
       self.assertEqual(receipt["status"], "archived")
       self.assertIn("thread/archive", [c.args[0] for c in rpc.call.call_args_list])
       self.assertEqual(st.job("j1")["result"], "preserve me")
       rpc.call.reset_mock()
-      rpc.call.side_effect = [{"thread": {"path": "/home/codex/archived_sessions/t.jsonl"}}, {}]
+      rpc.call.side_effect = [{"thread": {"id": "thread1", "path": "/home/codex/archived_sessions/t.jsonl"}}, {}]
       thread_cleanup.restore(rpc, "thread1", "s1")
       self.assertEqual(rpc.call.call_args_list[-1].args[0], "thread/unarchive")
 
@@ -165,12 +165,13 @@ class ArchiveTests(unittest.TestCase):
       with self.assertRaises(RuntimeError):
         thread_cleanup.archive("j1")
       self.assertEqual(st.job("j1")["codex_session"]["status"], "pending")
-      self.assertEqual(st.job("j1")["status"], "orphaned")
+      self.assertEqual(st.job("j1")["status"], "completed")
+      self.assertEqual(st.job("j1")["result"], "preserve me")
 
   def test_unrelated_thread_originator_is_not_archived(self) -> None:
     with patch("thread_cleanup.CodexRPC") as cls:
       rpc = cls.return_value.__enter__.return_value
-      rpc.call.return_value = {"thread": {"originator": "codex_cli_rs", "path": "/home/codex/sessions/user.jsonl"}}
+      rpc.call.return_value = {"thread": {"id": "thread1", "updatedAt": 100, "originator": "codex_cli_rs", "path": "/home/codex/sessions/user.jsonl"}}
       with self.assertRaisesRegex(ValueError, "originator"):
         thread_cleanup.archive("j1")
       self.assertEqual([c.args[0] for c in rpc.call.call_args_list], ["thread/read"])
@@ -179,18 +180,101 @@ class ArchiveTests(unittest.TestCase):
     with patch("thread_cleanup.CodexRPC") as cls:
       rpc = cls.return_value.__enter__.return_value
       rpc.call.side_effect = [
-        {"thread": {"originator": "codex_vscode", "threadSource": "claude_delegate",
+        {"thread": {"id": "thread1", "updatedAt": 100, "originator": "codex_vscode", "threadSource": "claude_delegate",
                     "path": "/home/codex/sessions/t.jsonl"}}, {},
-        {"thread": {"path": "/home/codex/archived_sessions/t.jsonl"}}]
+        {"thread": {"id": "thread1", "path": "/home/codex/archived_sessions/t.jsonl"}}]
       self.assertEqual(thread_cleanup.archive("j1")["status"], "archived")
 
   def test_legacy_resume_remembers_verified_owner_before_relabel(self) -> None:
     with patch("thread_cleanup.CodexRPC") as cls:
       rpc = cls.return_value.__enter__.return_value
-      rpc.call.side_effect = [{"thread": {"originator": "claude_delegate", "path": "/x/archived_sessions/t"}}, {}]
+      rpc.call.side_effect = [{"thread": {"id": "thread1", "updatedAt": 100, "originator": "claude_delegate", "path": "/home/codex/archived_sessions/t"}}, {}]
       thread_cleanup.restore(rpc, "thread1", "s1")
-      self.assertTrue(thread_cleanup.ownership({"originator": "codex_vscode"}, "s1", "thread1"))
-      self.assertFalse(thread_cleanup.ownership({"originator": "codex_vscode"}, "other-session", "thread1"))
+      self.assertTrue(thread_cleanup.ownership({"id": "thread1", "originator": "codex_vscode"}, "s1", "thread1"))
+      self.assertFalse(thread_cleanup.ownership({"id": "thread1", "originator": "codex_vscode"}, "other-session", "thread1"))
+
+  def test_pruned_sibling_and_pruned_index_do_not_lose_own_receipt(self) -> None:
+    st.save_session("s1", {"mode": "off", "jobs": ["missing"]})
+    archived = {"thread": {"id": "thread1", "updatedAt": 100, "originator": "claude_delegate", "path": "/home/codex/archived_sessions/t"}}
+    with patch("thread_cleanup.CodexRPC") as cls:
+      cls.return_value.__enter__.return_value.call.return_value = archived
+      self.assertEqual(thread_cleanup.archive("j1")["status"], "archived")
+    self.assertEqual(st.job("j1")["codex_session"]["status"], "archived")
+
+  def test_running_sibling_missing_from_session_index_blocks_archive(self) -> None:
+    st.write("active.json", ["j2"])
+    st.write("job-j2.json", dict(self.value, id="j2", status="scheduled"))
+    with patch("thread_cleanup.CodexRPC") as cls, self.assertRaisesRegex(ValueError, "still using"):
+      thread_cleanup.archive("j1")
+    cls.assert_not_called()
+
+  def test_mismatched_thread_read_or_archive_readback_fails_closed(self) -> None:
+    arch = {"id":"thread1", "originator":"claude_delegate", "path":"/home/codex/archived_sessions/t"}
+    with patch("thread_cleanup.CodexRPC") as cls:
+      rpc = cls.return_value.__enter__.return_value
+      rpc.call.return_value = {"thread": {**arch, "id":"unrelated"}}
+      with self.assertRaisesRegex(ValueError, "different thread id"):
+        thread_cleanup.archive("j1")
+      self.assertEqual([c.args[0] for c in rpc.call.call_args_list], ["thread/read"])
+      st.update_job("j1", helper_starting=False, backend_starting=False, status="completed")
+      rpc.call.side_effect = [{"thread":arch},{"thread":{**arch,"id":"other"}}]
+      with self.assertRaisesRegex(RuntimeError, "readback"):
+        thread_cleanup.archive("j1")
+      self.assertEqual(st.job("j1")["codex_session"]["status"], "pending")
+
+  def test_historical_archive_defers_direct_post_job_activity(self) -> None:
+    # A newer failed resume carried this thread id but never started a turn.
+    st.write("job-j2.json", dict(self.value,id="j2",status="failed",resume_job="j1",finished_at=500.0))
+    st.save_session("s1",{"jobs":["j1","j2"]})
+    with patch("thread_cleanup.CodexRPC") as cls:
+      rpc=cls.return_value.__enter__.return_value
+      rpc.call.return_value={"thread":{"id":"thread1","updatedAt":110,"originator":"claude_delegate",
+                                       "path":"/home/codex/sessions/t"}}
+      with self.assertRaisesRegex(ValueError,"changed after"):
+        thread_cleanup.archive("j1")
+      self.assertEqual([c.args[0] for c in rpc.call.call_args_list],["thread/read"])
+      self.assertEqual(st.job("j1")["status"],"completed")
+
+  def test_foreign_profile_never_opens_archive_backend(self) -> None:
+    st.update_job("j1",schedule={"account_scope":self.temp.name + "/original"})
+    with patch.dict(os.environ, {"CODEX_HOME":self.temp.name + "/other"}), patch("thread_cleanup.CodexRPC") as cls:
+      with self.assertRaisesRegex(ValueError, "account scope"):
+        thread_cleanup.archive("j1")
+      cls.assert_not_called()
+
+  def test_archive_readback_requires_recorded_profile(self) -> None:
+    st.update_job("j1",codex_home=self.temp.name)
+    with patch.dict(os.environ, {"CODEX_HOME":self.temp.name}), patch("thread_cleanup.CodexRPC") as cls:
+      rpc=cls.return_value.__enter__.return_value
+      rpc.call.side_effect = [
+        {"thread":{"id":"thread1","updatedAt":100,"originator":"claude_delegate","path":self.temp.name + "/sessions/day/t"}},
+        {}, {"thread":{"id":"thread1","path":"/other/archived_sessions/t"}}]
+      with self.assertRaisesRegex(RuntimeError, "readback"):
+        thread_cleanup.archive("j1")
+      self.assertEqual(st.job("j1")["status"], "completed")
+
+  def test_stale_archive_receipt_detects_exact_unarchived_rollout_only(self) -> None:
+    name="rollout-2026-12-05T14-49-50-thread1.jsonl"
+    home=Path(self.temp.name)
+    job=dict(self.value, codex_session={"status":"archived","thread_id":"thread1",
+      "archive_path":str(home/"archived_sessions"/name)})
+    self.assertFalse(thread_cleanup.needs_archive(job))
+    active=home/"sessions/2026/12/05"/name
+    active.parent.mkdir(parents=True)
+    active.with_name("unrelated.jsonl").touch()
+    self.assertFalse(thread_cleanup.needs_archive(job))
+    active.touch()
+    self.assertTrue(thread_cleanup.needs_archive(job))
+
+  def test_archive_readback_uses_innermost_native_storage_directory(self) -> None:
+    self.assertFalse(thread_cleanup.is_archived({"path":"/mnt/archived_sessions/profile/sessions/day/t.jsonl"}))
+    self.assertTrue(thread_cleanup.is_archived({"path":"/mnt/sessions/profile/archived_sessions/t.jsonl"}))
+
+  def test_creation_proof_survives_originator_relabel_and_cannot_be_rebound(self) -> None:
+    thread_cleanup.record_start("j1", "thread1", "s1")
+    self.assertTrue(thread_cleanup.ownership({"id":"thread1","originator":"codex_vscode"}, "s1", "thread1"))
+    self.assertFalse(thread_cleanup.ownership({"id":"thread1","threadSource":"claude_delegate"}, "s2", "thread1"))
+    self.assertFalse(thread_cleanup.ownership({"id":"wrong","originator":"claude_delegate"}, "s1", "thread1"))
 
   def test_thread_lock_blocks_resume_registration(self) -> None:
     @thread_cleanup.guard_resume

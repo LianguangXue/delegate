@@ -12,7 +12,7 @@ import stat
 
 import storage as st
 
-VERSION = "0.35.0"
+VERSION = "0.35.1"
 _VERSIONS: dict[str, str] = {}
 
 

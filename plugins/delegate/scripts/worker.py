@@ -371,7 +371,11 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       st.update_job(job_id, phase="thread/start")
       response = rpc.call("thread/start", params, timeout=120)
     thread_id = response["thread"]["id"]
-    st.update_job(job_id, thread_id=thread_id)
+    if value.get("thread_id"):
+      if thread_id != value["thread_id"]:
+        raise ValueError("Codex resumed a different thread; refusing to start a turn")
+    else:
+      thread_cleanup.record_start(job_id, thread_id, value["session_id"])
     # threadSource/serviceName already identify ownership; cosmetic naming must
     # not block execution on app-server versions with slow name persistence.
     if reason := runtime.claim_stop(job_id, started):
@@ -631,9 +635,10 @@ def claude_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
   secret_values = diagnostics.secrets(env)
   config_dir = env.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
   Path(config_dir).mkdir(parents=True, mode=0o700, exist_ok=True)
-  st.update_job(job_id, backend_config_dir=config_dir)
   thread_id = command[-1]
-  st.update_job(job_id, thread_id=thread_id)
+  observed_store = (str(Path(config_dir).resolve()), str((Path(config_dir) / "projects").resolve()))
+  st.update_job(job_id, thread_id=thread_id, cli_requested_thread_id=thread_id,
+                backend_config_dir=observed_store[0], cli_projects_dir=observed_store[1])
   output_path = st.root() / ("output-" + st.key(job_id) + ".json")
   error_path = st.root() / ("stderr-" + st.key(job_id) + ".txt")
   with tempfile.TemporaryFile(mode="w+") as output, tempfile.TemporaryFile(mode="w+") as error, tempfile.TemporaryFile(mode="w+") as input_file:
@@ -656,7 +661,19 @@ def claude_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       runtime.settings(job_id)
       deadline = runtime.deadline(value, started)
       monitor = worker_wait.ProgressMonitor(value)
+      observed_exe = None
       while proc.poll() is None:
+        try:
+          executable = os.readlink(f"/proc/{proc.pid}/exe")
+        except OSError:
+          executable = None
+        if executable and executable != observed_exe:
+          actual = cli_history.child_projects(proc.pid, process_identity, thread_id)
+          if actual:
+            if actual != observed_store:
+              st.update_job(job_id, backend_config_dir=actual[0], cli_projects_dir=actual[1])
+              observed_store = actual
+            observed_exe = executable
         monitor.sample()
         current = runtime.settings(job_id)
         deadline = runtime.deadline(current, started)
@@ -688,7 +705,7 @@ def claude_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
         "result": result.get("result", ""), "usage": result.get("usage"),
         "model_usage": result.get("modelUsage"),
         "error": result.get("api_error"),
-        "estimated_cost_usd": result.get("total_cost_usd"), "thread_id": result.get("session_id", thread_id),
+        "estimated_cost_usd": result.get("total_cost_usd"), "thread_id": thread_id,
       }
       if failed and not at.positive_usage({"usage": result.get("usage")}):
         outcome["inference_state"] = "not_started"
@@ -830,6 +847,10 @@ def main(job_id: str) -> None:
       outcome = codex_worker(value, prompt)
     elif value["provider"]["kind"] == "antigravity":
       outcome = antigravity_worker(value, prompt)
+      native_id = outcome.pop("thread_id", None)
+      cli_session = outcome.pop("cli_session", None)
+      if native_id:
+        st.update_job(job_id, thread_id=native_id, cli_session=cli_session)
     else:
       outcome = claude_worker(value, prompt)
   except InterruptedError as exc:
@@ -885,14 +906,16 @@ def main(job_id: str) -> None:
     elif has_active_group(current):
       st.update_job(job_id, status="orphaned", error="Backend cleanup is unconfirmed; inspect before resuming")
     else:
-      if (current.get("thread_id")
-          and current["provider"].get("kind") != "antigravity"
+      native_history = current.get("thread_id") or (
+        current["provider"]["kind"] == "antigravity" and current.get("agy_history_origin")
+        and current.get("inference_state") != "not_started")
+      if (native_history
           and (current.get("execution_environment") or {}).get("preflight", {}).get("status") != "blocked"):
         st.update_job(job_id, status="archiving")
         try:
           thread_cleanup.archive(job_id, finishing=True)
         except Exception as exc:
-          field = "codex_session" if current["provider"]["kind"] == "codex" else "cli_session"
+          field = {"codex":"codex_session", "antigravity":"agy_session"}.get(current["provider"]["kind"], "cli_session")
           st.update_job(job_id, **{field: {"status": "pending", "error": str(exc)}})
       current = st.job(job_id)
       if has_active_group(current):

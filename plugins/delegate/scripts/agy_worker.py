@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import time
 
+import agy_history
 import capabilities
 import credentials
 import diagnostics
@@ -18,6 +19,9 @@ from lifecycle import identity, stop_owned
 import runtime
 import storage as st
 import worker_wait
+
+archive = agy_history.archive
+needs_archive = agy_history.needs_archive
 
 DEFAULT_EFFORTS: list[str] = ["low", "medium", "high", "xhigh", "max"]
 DEFAULT_MODELS: list[str] = [
@@ -377,6 +381,7 @@ def build_command(
   perms = _resolve_job_permissions(job, agent)
   env = dict(os.environ)
   env.pop("DELEGATE_CALLER_HOST", None)
+  env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
   env["DELEGATE_WORKER"] = "1"
   local_bin = str(Path.home() / ".local" / "bin")
   path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
@@ -664,6 +669,8 @@ def run_agy(job: dict[str, Any], agent: dict[str, Any], provider: dict[str, Any]
         + " first, then execute its instructions and acceptance criteria."
       )
 
+    if tracked:
+      prompt_arg = agy_history.marker(job_id) + "\n" + prompt_arg
     command, env, resume_id = build_command(job, agent, provider, prompt_arg, extra_dirs=extra_dirs)
     secret_values = diagnostics.secrets(env)
     output_path = st.root() / ("output-" + st.key(job_id) + ".json") if tracked and job_id else None
@@ -675,7 +682,12 @@ def run_agy(job: dict[str, Any], agent: dict[str, Any], provider: dict[str, Any]
       if before_spawn:
         before_spawn()
       if tracked and job_id:
-        st.update_job(job_id, backend_starting=True, inference_state="attempted", inference_attempted_at=time.time())
+        started_at = time.time()
+        if resume_id:
+          agy_history.restore(job, resume_id)
+        st.update_job(job_id, backend_starting=True, inference_state="attempted", inference_attempted_at=started_at,
+                      agy_history_origin={"root":str(agy_history.default_root()), "started_at":started_at,
+                                          "parent_id":os.environ.get("ANTIGRAVITY_CONVERSATION_ID")})
       try:
         proc = subprocess.Popen(
           command,

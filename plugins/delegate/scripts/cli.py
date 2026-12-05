@@ -820,6 +820,10 @@ def parser() -> argparse.ArgumentParser:
   sub = commands.add_parser("schema", help="Show the exact current tool input schema")
   sub.add_argument("tool", nargs="?")
   commands.add_parser("scheduler", help="Durable queue, executor status and retention; use scheduler --help")
+  sub = commands.add_parser("history-repair", help="Preview or archive exact Delegate worker conversations")
+  sub.add_argument("--apply", action="store_true", help="Apply verified native archival")
+  sub.add_argument("--job", action="append", help="Exact job ID; repeat for multiple jobs")
+  sub.add_argument("--tasks", type=int, default=30, help="Number of recent retained tasks to inspect, 1..1000")
   sub = commands.add_parser("gc", help="Inspect or reclaim expired state; dry-run by default")
   sub.add_argument("--apply", action="store_true", help="Delete expired state, orphaned WAL files, and unused runtimes")
   sub.add_argument("--retention-days", type=int, default=14, help="Age in days before terminal artifacts expire")
@@ -948,6 +952,11 @@ def main(
             result_view=args.view, result_offset=args.offset, result_limit=args.limit, result_sha256=args.sha256
           )
         result = dispatch("delegate_job", arguments)
+    elif args.command == "history-repair":
+      if os.environ.get("DELEGATE_WORKER"):
+        raise ValueError("Workers cannot administer conversation history")
+      import history_repair
+      result = history_repair.repair(args.job, apply=args.apply, tasks=args.tasks)
     elif args.command == "gc":
       result = gc_store.collect_garbage(apply=args.apply, retention_days=args.retention_days)
     else:

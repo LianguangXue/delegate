@@ -1,6 +1,6 @@
 # 快速安装：Claude Code、Codex、Antigravity、DeepSeek Harness
 
-当前实现：delegate 0.35.0；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
+当前实现：delegate 0.35.1；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
 
 持久排队、重复唤醒与定期回收使用独立用户级调度器。先旁路核对，再启用正式派发。[数据库选择、安装与回退](LIFECYCLE.zh-CN.md)。
 
