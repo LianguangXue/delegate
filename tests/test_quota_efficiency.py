@@ -402,6 +402,11 @@ class QuotaEfficiencyTests(unittest.TestCase):
     with patch("service.reconcile", return_value=st.job("jrun1")):
       res_wait = service.jobs("s1", action="result", job_id="jrun1", wait_seconds=1)
     self.assertIn("anti_polling_notice", res_wait)
+    self.assertEqual(res_wait["completion"]["wait_stdin"]["job_id"], "jrun1")
+    with patch("service.completion.describe", return_value={"watcher_active":True, "mode":"notify", "stop_may_defer":True}):
+      watched = service.jobs("s1", action="result", job_id="jrun1", wait_seconds=1)
+    self.assertNotIn("anti_polling_notice", watched)
+    self.assertEqual(watched["next_action"], "await_notification")
 
     done_job = {**job, "status": "completed", "result": "Changed app.py line 10; pytest OK", "pid": None}
     st.write("job-jrun1.json", done_job)

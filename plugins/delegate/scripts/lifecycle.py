@@ -76,7 +76,13 @@ def stop_owned(proc: subprocess.Popen, record: dict[str, Any]) -> None:
         time.sleep(0.1)
     if group_running(record):
       raise RuntimeError("Owned backend group is still running")
-  proc.wait(timeout=3)
+  try:
+    proc.wait(timeout=3)
+  except subprocess.TimeoutExpired:
+    # A busy host can delay reaping after the last group member exits. Never resend the turn.
+    if group_running(record):
+      raise
+    proc.wait(timeout=15)
 
 
 def active_groups(value: dict[str, Any]) -> list[dict[str, Any]]:

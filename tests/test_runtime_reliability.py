@@ -42,6 +42,36 @@ class ReliabilityTests(unittest.TestCase):
     self.env.stop()
     self.temp.cleanup()
 
+  def test_reap_grace_requires_stopped_group(self):
+    proc = Mock()
+    proc.wait.side_effect = [subprocess.TimeoutExpired("fixture", 3), 0]
+    with patch("lifecycle.identity", return_value=None), patch("lifecycle.group_running", return_value=False):
+      lifecycle.stop_owned(proc, {"pid": 345})
+    self.assertEqual([c.kwargs["timeout"] for c in proc.wait.call_args_list], [3, 15])
+    proc.wait.side_effect = subprocess.TimeoutExpired("fixture", 3)
+    with patch("lifecycle.identity", return_value=None), patch("lifecycle.group_running", side_effect=[False, True]):
+      with self.assertRaises(subprocess.TimeoutExpired):
+        lifecycle.stop_owned(proc, {"pid": 345})
+
+  def test_repeated_active_status_supplies_waiter_without_changing_mode(self):
+    import result_delivery
+    st.save_session("s", {"host_kind":"codex", "jobs":["jfixture"]})
+    self.assertNotIn("completion", service.summary(self.job))
+    job = dict(self.job, parent_polls={"status":1, "result":0})
+    head = result_delivery.job_head(service.summary(job))
+    self.assertEqual(head["next_action"], "arm_background_wait")
+    self.assertEqual(head["completion"]["wait_command"], "delegate-agent wait codex")
+    self.assertEqual(head["completion"]["wait_stdin"], {"session_id":"s", "job_id":"jfixture", "background":True})
+    self.assertEqual(head["completion"]["mode"], "wait")
+    self.assertIsNone(head["next_call"])
+
+  def test_validation_labels_do_not_store_payload_and_count_legacy(self):
+    st.write("dispatch-rejections.json", {"events":[[time.time(), "validation"]]})
+    dispatch_metrics.rejection("validation", ValueError("source_inputs missing private-file"))
+    self.assertNotIn("private-file", str(st.read("dispatch-rejections.json")))
+    self.assertEqual(dispatch_metrics.recent_validation(), {
+      "total":2,"categorized":1,"by_reason":{"inputs":1},"partial":False})
+
   def test_native_wait_observation_distinguishes_missing_zero_and_counter_reset(self):
     job = {"usage_delta": {"inputTokens": 100, "cachedInputTokens": 90, "outputTokens": 2},
            "usage_observed_at": 10}

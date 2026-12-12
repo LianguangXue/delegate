@@ -313,9 +313,9 @@ def dispatch(name: str, arguments: dict[str, Any]) -> Any:
     marker = dispatch_metrics.pre_registration.set(True)
     try:
       return _run_tool(arguments)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
       if dispatch_metrics.pre_registration.get():
-        dispatch_metrics.rejection("validation")
+        dispatch_metrics.rejection("validation", exc)
       raise
     finally:
       dispatch_metrics.pre_registration.reset(marker)

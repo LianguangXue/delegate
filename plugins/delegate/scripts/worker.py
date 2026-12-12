@@ -389,7 +389,7 @@ def codex_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     response = rpc.call("turn/start", {"threadId": thread_id, "model": value["model"],
       "effort": value["effort"], "cwd": value["cwd"], "approvalPolicy": "never", "sandboxPolicy": policy,
       "serviceTierForTurn": "default", "input": [{"type": "text", "text": prompt}]},
-      timeout=120)
+      timeout=240)
     turn_id = response["turn"]["id"]
     native_wait = {"worker_wait_total_seconds": 0.0} if value.get("worker_wait_supported") else {}
     st.update_job(job_id, turn_id=turn_id, phase="executing", inference_state="running", **native_wait)

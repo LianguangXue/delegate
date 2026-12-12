@@ -15,6 +15,7 @@ import capabilities
 import completion
 import delivery
 import gc_store
+import dispatch_metrics
 import hosts
 from lifecycle import ACTIVE, reconcile
 import persistent_tasks
@@ -896,6 +897,7 @@ def main(
         hosts.check({"session_id": args.session_id})
       result = {
         "cli_version": runtime_image.VERSION,
+        "validation_last_7_days": dispatch_metrics.recent_validation(),
         "scripts": str(Path(__file__).resolve().parent),
         "connected_mcp_version": "unknown: check the CONNECTED MCP delegate_control status server_runtime.version",
         "capabilities": [

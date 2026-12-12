@@ -680,7 +680,10 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
   if warning := delivery.parent_deadline_status(value):
     output["parent_deadline_warning"] = warning
   output["background"] = not value.get("await_completion", True)
-  if value.get("completion_mode") == "notify" or value.get("completion_waiters"):
+  polls = value.get("parent_polls") or {}
+  repeated = polls.get("status", 0) + polls.get("result", 0) >= 1
+  if (value.get("completion_mode") == "notify" or value.get("completion_waiters")
+      or (value["status"] in ACTIVE - {"orphaned"} and (repeated or value.get("wait_count")))):
     output["completion_mode"] = value.get("completion_mode", "wait")
     output["completion"] = completion.describe(value)
   output["attempt"] = at.describe(value)
@@ -1870,21 +1873,23 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
     while value["status"] in ACTIVE and value["status"] != "orphaned" and time.monotonic() < deadline:
       time.sleep(min(1, max(0, deadline - time.monotonic())))
       value = reconcile(job_id)
-    dispatch_metrics.capture_poll(value)
     anti_polling = False
     if value["status"] in ACTIVE - {"orphaned"} and wait_seconds:
       with st.locked():
-        current = st.job(job_id)
-        current["wait_count"] = current.get("wait_count", 0) + 1
-        st.write("job-" + st.key(job_id) + ".json", current)
-        anti_polling = current["wait_count"] >= 1
+        value = st.job(job_id)
+        if value["status"] in ACTIVE - {"orphaned"}:
+          value["wait_count"] = value.get("wait_count", 0) + 1
+          st.write("job-" + st.key(job_id) + ".json", value)
+          anti_polling = True
+    dispatch_metrics.capture_poll(value)
     def _with_wait_hint(payload: dict[str, Any]) -> dict[str, Any]:
-      if anti_polling and value["status"] in ACTIVE - {"orphaned"}:
-        wait_cmd = completion.describe(value)["wait_command"]
-        payload["anti_polling_notice"] = (
-          "Still running after wait_seconds. Avoid repeated LLM waits; arm notifications with "
-          f"delegate_job(action='watch', job_id='{job_id}') and run `{wait_cmd}` in host background."
-        )
+      if anti_polling:
+        notice = payload.get("completion") or completion.describe(value)
+        if not notice["watcher_active"]:
+          payload["anti_polling_notice"] = (
+            f"Still running. Run `{notice['wait_command']}` once in host background using completion.wait_stdin."
+          )
+          payload.setdefault("completion", notice)
       return payload
     if result_view == "auto" and not detail and not result_offset and not result_sha256 and value["status"] in ACTIVE - {"orphaned"}:
       active = result_delivery.job_head(summary(value))

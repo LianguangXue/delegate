@@ -40,7 +40,7 @@ class DispatchTests(unittest.TestCase):
     self.assertEqual(outcome['status'],'completed')
     self.assertNotIn('thread/name/set',[m for m,t in calls])
     self.assertEqual(dict(calls)['thread/resume'],120)
-    self.assertEqual(dict(calls)['turn/start'],120)
+    self.assertEqual(dict(calls)['turn/start'],240)
   def test_large_instructions_are_referenced_without_aborting_or_duplicating(self):
     p=Path(self.tmp.name)/'AGENTS.md';p.write_text('x'*40001)
     (p.parent/'CLAUDE.md').symlink_to(p)

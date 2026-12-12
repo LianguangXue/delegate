@@ -154,6 +154,9 @@ def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
       head.update(next_action="await_notification" if notice.get("stop_may_defer") else "waiter_running", next_call=None)
     else:
       head["next_action"] = "arm_background_wait"
+      if notice.get("mode") == "wait":
+        head["next_call"] = None
+        head["completion"]["instruction"] = "Run wait_command once in background with wait_stdin as JSON. Collect on notification."
       head["completion"].update({k: notice[k] for k in ("wait_command", "wait_stdin") if k in notice})
   elif value["status"] in ACTIVE - {"orphaned"}:
     head.update(next_action="notification_optional", completion={"mode": "manual", "watcher_active": False,

@@ -3,6 +3,12 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.4
+
+- Offer a direct background waiter on repeated active checks, preserving the existing synchronous and notification choices.
+- Allow a slow Codex startup handshake and turn acknowledgement within the job deadline. Retry only the process wait after the owned group has exited.
+- `delegate-agent doctor` reports seven-day validation categories and coverage without recording argument values or exception text.
+
 ## delegate 0.35.3
 
 - Prefer `gpt-6.3-astra` for eligible Astra recommendations with older catalog entries as fallbacks.

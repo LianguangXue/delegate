@@ -65,7 +65,7 @@ class CodexRPC:
       self.reader.start()
       os.set_blocking(self.proc.stdin.fileno(), False)
       self.call("initialize", {"clientInfo": {"name": "claude_delegate", "version": runtime_image.VERSION},
-                               "capabilities": {"experimentalApi": True}})
+                               "capabilities": {"experimentalApi": True}}, timeout=60 if deadline is not None else 30)
       self.send({"method": "initialized", "params": {}})
     except BaseException:
       self.close()

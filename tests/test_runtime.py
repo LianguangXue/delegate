@@ -50,7 +50,7 @@ class RuntimeTests(unittest.TestCase):
       result=worker.codex_worker(job,'fixture')
     self.assertEqual(result['status'],'completed')
     self.assertNotIn('turn/interrupt',[m for m,t in calls])
-    self.assertEqual(dict(calls)['turn/start'],120)
+    self.assertEqual(dict(calls)['turn/start'],240)
   def test_rpc_budget_can_change_without_extending_control_timeout(self):
     rpc=codex_rpc.CodexRPC.__new__(codex_rpc.CodexRPC);limit=[10]
     rpc.deadline=lambda:limit[0]
