@@ -485,6 +485,20 @@ class AdvisoryDispatchTests(unittest.TestCase):
     )
     self.assertEqual((be_complex_cap["model"], be_complex_cap["effort"]), ("gpt-6.2-astra", "high"))
 
+    catalog = st.read("catalog-codex.json")
+    catalog["models"].append({"model": "gpt-6.3-astra", "supportedReasoningEfforts": [{"reasoningEffort": "high"}]})
+    st.write("catalog-codex.json", catalog)
+    be_complex_cap = advisory.recommend(
+      "Design lock-free distributed transaction log",
+      caller_host="claude",
+      workflow="backend-module",
+      task_profile={
+        "kind": "architecture", "scope": "system", "uncertainty": "high", "risk": "high", "validation": "tests",
+      },
+      estimated_lines=250,
+    )
+    self.assertEqual((be_complex_cap["model"], be_complex_cap["effort"]), ("gpt-6.3-astra", "high"))
+
     # Re-enable sol-first and run optimizer.plan for sensitive gate-review -> gpt-6.2-sol xhigh!
     cfg["model_policy"] = {"mode": "sol-first", "quality_escalation": True}
     st.write("config.json", cfg)

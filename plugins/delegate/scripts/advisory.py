@@ -811,8 +811,8 @@ def recommend(
     )
   if comp == "complex" and not sol_first:
     model = _pick_model(
-      ("gpt-6.2-astra", "gpt-6.1-astra", "gpt-6-astra"),
-      "astra", "codex", role, prov, cfg, "gpt-6.2-astra",
+      ("gpt-6.3-astra", "gpt-6.2-astra", "gpt-6.1-astra", "gpt-6-astra"),
+      "astra", "codex", role, prov, cfg, "gpt-6.3-astra",
     )
     return _pack(
       "delegate", "backend-module", "codex-builder", model, "high", sensitive_scope=sensitive,
