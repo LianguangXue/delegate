@@ -7,6 +7,7 @@ import hashlib
 import json
 import tempfile
 import socket
+import select
 import subprocess
 import sys
 import time
@@ -587,24 +588,68 @@ def prelaunch(job: dict) -> None:
     credentials.environment(job["provider"])
 
 
-def tick(db: Ledger, cfg: dict) -> None:
+def wake_address(cfg: dict) -> str:
+  """Linux abstract socket scoped to this executor's user and scheduler store."""
+  return "\0delegate-" + str(os.getuid()) + "-" + hashlib.sha256(cfg["identity"].encode()).hexdigest()
+
+
+def wake(cfg: dict) -> None:
+  """Best effort only. The durable inbox is authoritative, including after a restart."""
+  try:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sender:
+      sender.setblocking(False)
+      sender.sendto(b"1", wake_address(cfg))
+  except OSError:
+    pass
+
+
+def wait_for_work(listener: socket.socket | None, timeout: float = 2) -> None:
+  """Coalesce bursts while retaining the original recovery interval for older submitters."""
+  if listener is None:
+    time.sleep(timeout)
+    return
+  if select.select([listener], [], [], timeout)[0]:
+    for _ in range(64):
+      try:
+        listener.recv(1)
+      except BlockingIOError:
+        break
+
+
+def tick(db: Ledger, cfg: dict) -> bool:
+  """Return True when a slow launch needs a fresh supervision pass before more work."""
   import service
 
   if cfg.get("mode") == "shadow":
-    return
+    return False
   if st.read("scheduler-inbox.json", []) or st.read("dispatch-pending.json", []):
     ingest(db, cfg)
   if not db.query(
     "SELECT id FROM delegate_attempt WHERE node=? AND state IN ('waiting','launching','running','recovery') LIMIT 1",
     (local_node(),),
   ).fetchone():
-    return
+    return False
   service.sweep_active()
   reconcile_claims(db)
-  claimed = claim(db, cfg)
-  if not claimed:
-    return
-  job, ticket = claimed
+  # Each attempt still takes its own transaction, quota check and fenced launch ticket.
+  batch_deadline = time.monotonic() + 5
+  for _ in range(min(cfg["host_limit"], 16)):
+    if not db.query("SELECT 1 FROM delegate_attempt WHERE node=? AND state='waiting' LIMIT 1",
+                    (local_node(),)).fetchone():
+      break
+    if config() != cfg:
+      break
+    claimed = claim(db, cfg)
+    if not claimed:
+      break
+    launch(*claimed)
+    if time.monotonic() >= batch_deadline:
+      return True
+  return False
+
+
+def launch(job: dict, ticket: str) -> None:
+  """Start one reserved job outside the admission lock."""
   try:
     prelaunch(job)
     child = subprocess.Popen(
@@ -671,6 +716,15 @@ def serve() -> None:
     if cfg["mode"] in {"active", "drain"}:
       guard(cfg, True)
     db = Ledger(cfg)
+    listener = None
+    try:
+      listener = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+      listener.bind(wake_address(cfg))
+      listener.setblocking(False)
+    except OSError:
+      if listener is not None:
+        listener.close()
+      listener = None
     last_gc = last_beat = last_repair = 0.0
     repair_worker = None
     try:
@@ -678,7 +732,7 @@ def serve() -> None:
         current = config()
         if not current or current["identity"] != cfg["identity"]:
           raise ValueError("Scheduler state changed or disappeared; stopping this owner")
-        tick(db, current)
+        continue_batch = tick(db, current)
         now = time.time()
         if now - last_beat >= 10:
           if current["mode"] == "shadow":
@@ -708,6 +762,9 @@ def serve() -> None:
             result = {"deferred": str(exc)[:500]}
           st.write("scheduler-gc-" + node + ".json", {"at": now, **result})
           last_gc = now
-        time.sleep(2)
+        if not continue_batch:
+          wait_for_work(listener)
     finally:
+      if listener is not None:
+        listener.close()
       db.close()

@@ -3,6 +3,8 @@
 from pathlib import Path
 from unittest.mock import patch
 import os
+import socket
+import select
 import subprocess
 import tempfile
 import time
@@ -66,6 +68,48 @@ class DurableTests(unittest.TestCase):
       jid, status="completed", finished_at=time.time(), result=result, collected_at=time.time(), review="accepted"
     )
     scheduler.reconcile_claims(self.db)
+
+  def test_wake_and_drain_multiple_slots_in_one_pass(self):
+    self.cfg["provider_limits"]["codex"] = 2
+    st.write("scheduler-config.json", self.cfg)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as listener:
+      listener.bind(scheduler.wake_address(self.cfg))
+      listener.setblocking(False)
+      jobs = [self.run_job(item) for item in ("first", "second", "third")]
+      self.assertEqual(jobs[0]["queue"]["reason"], "awaiting_scheduler")
+      self.assertTrue(select.select([listener], [], [], 0)[0])
+      scheduler.wait_for_work(listener, 0)
+      self.assertFalse(select.select([listener], [], [], 0)[0])
+    with patch.object(scheduler, "launch") as launch:
+      scheduler.tick(self.db, self.cfg)
+      self.assertEqual([c.args[0]["id"] for c in launch.call_args_list], [j["id"] for j in jobs[:2]])
+      self.assertEqual(len(st.read("active.json")), 2)
+      self.assertEqual(st.job(jobs[2]["id"])["status"], "scheduled")
+      scheduler.tick(self.db, self.cfg)
+      self.assertEqual(launch.call_count, 2)
+
+  def test_slow_launch_yields_before_claiming_next_slot(self):
+    self.cfg["provider_limits"]["codex"] = 2
+    st.write("scheduler-config.json", self.cfg)
+    self.run_job("first")
+    second = self.run_job("second")
+    with patch.object(scheduler, "launch") as launch, patch.object(scheduler, "time") as clock:
+      clock.time.side_effect = time.time
+      clock.monotonic.side_effect = [0, 6]
+      self.assertTrue(scheduler.tick(self.db, self.cfg))
+      self.assertEqual(launch.call_count, 1)
+      self.assertEqual(st.job(second["id"])["status"], "scheduled")
+
+  def test_missing_listener_preserves_pending_submission_and_provider_cap(self):
+    first = self.run_job("first")
+    second = self.run_job("second")
+    with patch.object(scheduler, "launch") as launch:
+      scheduler.tick(self.db, self.cfg)
+      self.assertEqual(launch.call_count, 1)
+      self.assertEqual(launch.call_args.args[0]["id"], first["id"])
+      self.assertEqual(st.job(second["id"])["status"], "scheduled")
+    st.write("scheduler-heartbeat-" + self.node + ".json", {})
+    self.assertEqual(service.summary(st.job(second["id"]))["queue"]["reason"], "heartbeat_stale")
 
   def test_disconnect_duplicate_claim_restore_and_no_second_worker(self):
     real = subprocess.Popen

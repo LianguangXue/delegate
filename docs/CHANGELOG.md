@@ -3,6 +3,11 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.5
+
+- Wake the local scheduler on durable registration and claim multiple eligible jobs per pass. Keep the periodic recovery scan and per-job admission limits.
+- Scheduled receipts include waiting time, observed global occupancy and heartbeat freshness.
+
 ## delegate 0.35.4
 
 - Offer a direct background waiter on repeated active checks, preserving the existing synchronous and notification choices.

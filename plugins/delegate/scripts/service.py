@@ -696,7 +696,14 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
     if value["status"]=="scheduled":
       sample=st.read("scheduler-heartbeat-"+st.key(meta["node"])+".json",{}) or {}
       queue=sample.get("next_waiting",[]) if sample.get("store")==meta["store"] else []
+      active = st.read("active.json", [])
+      limit = st.config()["max_concurrency"]
+      reason = "global_limit" if len(active) >= limit else "awaiting_scheduler"
+      if sample.get("store") != meta["store"] or time.time() - (sample.get("at") or 0) > 30:
+        reason = "heartbeat_stale"
       output["queue"]={"executor":meta["node"],"observed_at":sample.get("at"),
+                       "reason":reason, "active_count":len(active), "global_limit":limit,
+                       "elapsed_seconds":round(max(0, time.time() - value["created_at"]), 2),
                        "sample_position":queue.index(value["id"])+1 if value["id"] in queue else None}
   output["record_path"] = str(st.root() / ("job-" + value["id"] + ".json"))
   return output
@@ -1707,6 +1714,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
       persistent_tasks.validate_launch_locked(launch, value)
     registration.commit_locked(value)
   if managed:
+    scheduler.wake(current_scheduler)
     return {**summary(st.job(job_id)), "dispatch_state":"created"}
   try:
     child = subprocess.Popen([sys.executable, str(Path(image["path"]) / "worker.py"), job_id],

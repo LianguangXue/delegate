@@ -166,7 +166,7 @@ def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
   warning = head.get("parent_deadline_warning") or {}
   state = [head.get(k) for k in ("status", "phase", "review", "subject_verdict", "progress", "checkpoint",
                                  "next_action", "completion", "warnings", "error", "auto_extension")]
-  cursor = fingerprint(serialize([value["session_id"], value["id"], (head.get("queue") or {}).get("sample_position"), *state, warning.get("deadline_at"), runtime.get("timeout_seconds")]))[:20]
+  cursor = fingerprint(serialize([value["session_id"], value["id"], (head.get("queue") or {}).get("sample_position"), (head.get("queue") or {}).get("reason"), *state, warning.get("deadline_at"), runtime.get("timeout_seconds")]))[:20]
   if since and cursor == since and value["status"] in ACTIVE - {"orphaned"}:
     head = {k: head[k] for k in ("id", "session_id", "status", "next_action", "completion") if k in head}
     head["unchanged"] = True

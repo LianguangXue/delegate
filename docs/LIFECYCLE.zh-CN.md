@@ -37,3 +37,9 @@ delegate-agent scheduler mode active
 `delegate-agent history-repair` 预览最近 30 个保留任务；`--tasks 1000` 覆盖保留索引，`--job JOB` 可重复指定。检查回执后加 `--apply` 执行同一范围，输出列出候选、已归档和推迟原因。此操作保留报告、检查点和私人对话数据；普通 GC 仍遵循独立的保留期。
 
 Codex 使用原生归档 API 并回读相同线程 ID。Claude/DeepSeek 使用实际 CLI 配置目录，以独占会话 ID、工作目录和首轮任务证据定位；遇到后续人工使用时保留。AGY 在原生会话锁内设置归档标记，并将经过核对的数据库及伴随文件移入私有归档，使其退出活动列表。显式原生续跑可恢复原文件；持久调度继续按既有策略选择检查点。托管任务的私有归档沿用保留期，未收取、仍有引用或身份不符时推迟过期清理。
+
+### 排队与启动
+
+登记成功后，提交方通知本机调度器立即检查持久队列。一轮可连续分配多个空位，每次仍校验权限、额度和并发上限。通知丢失或旧版提交方未发送通知时，调度器继续每两秒检查。启动预检与共享盘 I/O 另计。
+
+`scheduled` 表示已经登记、尚未领取。查看回执中的 `queue.elapsed_seconds` 和 `queue.reason`。显示 `global_limit` 时，活动索引已达到全局上限；`heartbeat_stale` 表示缺少近期调度器心跳；`awaiting_scheduler` 表示等待调度器领取，也可能受节点或账号上限限制。使用 `delegate-agent scheduler status` 核对实际槽位。领取后 `scheduler_launching` 表示启动预检或 worker 正在连接。请沿用原任务 ID 等待。
