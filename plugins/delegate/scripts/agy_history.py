@@ -279,7 +279,7 @@ def archive(job_id: str, finishing: bool = False) -> dict:
     return receipt
 
 
-def restore(job: dict, tid: str) -> None:
+def restore(job: dict, tid: str, expected_root: Path | None = None) -> None:
   """Restore a quarantined database only for a registered same-parent native continuation."""
   import thread_cleanup
   if not _UUID.fullmatch(tid):
@@ -290,7 +290,7 @@ def restore(job: dict, tid: str) -> None:
     if not journal:
       return
     if (not job.get("resume_job") or journal.get("session_id") != job["session_id"]
-        or journal.get("thread_id") != tid or journal.get("root") != str(default_root())
+        or journal.get("thread_id") != tid or journal.get("root") != str(expected_root or default_root())
         or st.job(job["resume_job"]).get("thread_id") != tid):
       raise ValueError("AGY native resume does not match owned archive")
     root = Path(journal["root"])

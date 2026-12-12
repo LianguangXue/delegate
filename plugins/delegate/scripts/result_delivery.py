@@ -121,7 +121,7 @@ def trace_receipt(job: dict[str, Any]) -> dict[str, Any]:
 def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
   """Project a public status/admission to actionable fields. The cursor ignores heartbeat/timer noise."""
   keys = ("id", "job_id", "task_id", "logical_task_id", "attempt_id", "attempt_number", "wake_mode", "queue", "scheduler_phase", "retention_state", "session_id", "request_id", "dispatch_state", "work_item", "status", "agent",
-          "provider_name", "model", "effort", "workflow", "route_origin", "review", "subject_verdict",
+          "provider_name", "account_alias", "model", "effort", "workflow", "route_origin", "review", "subject_verdict",
           "background", "completion_mode", "next_call", "review_followup", "job_runtime_version", "server_runtime_version")
   head = {k: value[k] for k in keys if value.get(k) is not None}
   for field in ("error", "recovery_advice", "permission_denials", "parent_deadline_warning", "auto_extension", "runtime_stop_detail"):

@@ -573,8 +573,15 @@ def prelaunch(job: dict) -> None:
     job["schedule"]["source_version"].get("verified") and source_version(job) != job["schedule"]["source_version"]
   ):
     raise ValueError("Declared inputs changed while queued")
-  service.choose(job["role"], job["provider"], job["provider_name"], job["model"], job["effort"])
+  account = service.choose(job["role"], job["provider"], job["provider_name"], job["model"], job["effort"])
+  if job["provider"]["kind"] == "antigravity" and account != job.get("agy_account_id"):
+    raise ValueError("AGY account changed during queue wait; replan")
   quota = service.quota(job["provider_name"], session_id=job["session_id"])
+  if job["provider"]["kind"] == "antigravity":
+    import agy_worker
+    if quota.get("agy_account_id") != job.get("agy_account_id"):
+      raise ValueError("AGY account changed during quota check; replan")
+    agy_worker.check_subscription(quota, job["model"], st.config()["quota_reserve_percent"])
   if job["provider"]["kind"] == "codex":
     service.check_quota(quota, st.config()["quota_reserve_percent"])
   remaining = budget.remaining(quota, "codex" if job["provider"]["kind"] == "codex" else "claude")

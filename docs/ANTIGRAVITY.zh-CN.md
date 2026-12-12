@@ -9,6 +9,20 @@
 
 安装脚本使用全名 `antigravity`。命令行的 `--host agy` 指当前主会话，`ask agy` 指由 AGY 执行。只把 AGY 用作执行端时，在发起委派的宿主配置 Delegate 即可。先在相应宿主中运行 `delegate-agent advise "检查 README.md" --host agy --files README.md` 可预览 AGY 主会话的选型建议。
 
+## 选择执行账号
+
+已有 Claude Switch Bridge 且本机安装目录为 `~/cc-switch` 时，用 `claude-switch antigravity-list` 核对扩展账号及其 CLI 登录状态。配置示例：
+
+```text
+delegate_configure(section="providers", name="antigravity", value={"agy_account":"extension"})
+```
+
+- `extension` 跟随 Bridge 核实的 Cursor 扩展当前登录。新任务使用新身份，已登记任务在身份变化时拒绝跨账号启动。
+- `alias:NAME` 固定使用 Bridge 中名为 NAME 的独立账号。
+- `cli` 使用原生默认 CLI，也是未配置此字段时的兼容行为。
+
+可在 `delegate_catalog(provider_name="antigravity", refresh=true)` 查看 `account_alias`。跟随和固定模式复用 Bridge 选定的官方 CLI 与隔离目录，账号无法核实时停止派发。原生续跑要求同一账号和归档目录。此设置仅影响 Delegate 的 AGY 执行端。
+
 ## 只使用订阅额度
 
 Delegate 0.35.6 起，AGY 子任务使用会话级 `--settings '{"useG1Credits":false}'`，禁止订阅耗尽后回退到 AI credits。个人交互会话沿用自己的设置。使用 `agy usage` 查看当前 CLI 账号的额度和重置时间，`agy models` 只列模型。Gemini 的 Carbon、Neon、Hydrogen 和编排器共享 Gemini 窗口，Claude/GPT 另计。

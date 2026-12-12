@@ -216,6 +216,57 @@ class AgyWorkerTests(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "unreadable JSON"):
       agy_worker.parse_output('{"status":"SUCCESS","response":"', {})
 
+  def test_agy_selector_update_requires_resolvable_profile(self):
+    import service
+    st.write("config.json", st.DEFAULT_CONFIG)
+    before = st.config()
+    with patch("agy_account.resolve", side_effect=ValueError("identity mismatch")):
+      with self.assertRaisesRegex(ValueError, "identity mismatch"):
+        service.configure("providers", "antigravity", {"agy_account":"extension"})
+    self.assertEqual(st.config(), before)
+    with patch("agy_account.resolve", return_value={"alias":"selected"}):
+      service.configure("providers", "antigravity", {"agy_account":"extension"})
+    self.assertEqual(st.config()["providers"]["antigravity"]["agy_account"], "extension")
+
+  def test_bridge_profile_binds_catalog_launch_and_history(self):
+    import agy_account
+    import service
+    provider = {"kind":"antigravity","enabled":True,"command":"agy","agy_account":"extension",
+                "efforts":["high"]}
+    def profile(alias):
+      return {"id":alias,"alias":alias,"paths":{"HOME":str(self.root/alias),
+              "GEMINI_HOME":str(self.root/alias/".gemini")},"inherit":["PATH"],"binary":"/bin/agy"}
+    a, b = profile("a"), profile("b")
+    job = {"model":"gemini-4-carbon-high","effort":"high","permissions":"read-only","agy_account_id":"a"}
+    with patch("agy_account.bridge_profile", return_value=a) as resolve, patch("agy_worker.subprocess.run") as probe:
+      probe.return_value.returncode = 0
+      probe.return_value.stdout = "gemini-4-carbon-high\tGemini 4 Carbon (High)"
+      first = agy_worker.catalog(provider)
+      self.assertEqual(first["account_alias"],"a")
+      argv, env, _ = agy_worker.build_command(job, {}, provider, "Review")
+      self.assertEqual(argv[0], "/bin/agy")
+      self.assertEqual(env["HOME"], probe.call_args.kwargs["env"]["HOME"])
+      self.assertEqual(agy_account.history_root(a), Path(env["GEMINI_HOME"])/"antigravity-cli")
+      self.assertIs(json.loads(argv[argv.index("--settings")+1])["useG1Credits"], False)
+      resolve.return_value = b
+      self.assertEqual(agy_worker.catalog(provider)["account_alias"], "b")
+      self.assertEqual(probe.call_count, 2)
+      with self.assertRaisesRegex(ValueError, "account changed"):
+        agy_worker.build_command(job, {}, provider, "Review")
+    with patch("storage.config",return_value={"providers":{"antigravity":provider}}), patch(
+        "agy_account.bridge_profile",side_effect=[a,b]), patch("agy_worker.subscription_usage",side_effect=[
+        {"windows":{}},{"windows":{"gemini-weekly":{"remaining_percent":34}}}]) as usage:
+      self.assertEqual(service.quota("antigravity")["account_alias"], "a")
+      self.assertEqual(service.quota("antigravity")["account_alias"], "b")
+      self.assertEqual(usage.call_count, 2)
+    with patch("agy_account.bridge_profile",side_effect=ValueError("missing")):
+      with self.assertRaisesRegex(ValueError, "missing"):
+        agy_worker.catalog(provider)
+    self.assertEqual(agy_account.resolve({"agy_account":"cli"}), {})
+    agy_account.validate("alias:work-1")
+    with self.assertRaises(ValueError):
+      agy_account.validate("alias:../other")
+
   def test_subscription_windows_are_separate_and_disabled_windows_are_ignored(self):
     rows = [{"id":"gemini-weekly", "remaining_fraction":0, "reset_time":"2026-12-13T02:31:10Z"},
             {"id":"gemini-5h", "remaining_fraction":0, "disabled":True},

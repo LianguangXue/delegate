@@ -769,6 +769,8 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       raise InterruptedError("Antigravity worker cancelled before launch")
     import service
     sample = service.quota(value["provider_name"], refresh=True, session_id=value["session_id"])
+    if sample.get("agy_account_id") != value.get("agy_account_id"):
+      raise ValueError("AGY account changed before launch; replan")
     agy_worker.check_subscription(sample, value["model"], st.config()["quota_reserve_percent"])
     current = st.job(job_id)
     if current.get("cancel_requested"):

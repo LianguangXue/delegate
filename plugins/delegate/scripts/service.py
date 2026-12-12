@@ -246,6 +246,7 @@ def _catalog(provider_name: str, refresh: bool) -> dict[str, Any]:
     return {
       "provider": provider_name,
       "provider_kind": "antigravity",
+      "agy_account_id": raw.get("agy_account_id"), "account_alias": raw.get("account_alias","cli"),
       "source": raw.get("source", "agy models"),
       "observed_at": raw.get("observed_at", time.time()),
       "enabled": provider["enabled"],
@@ -310,9 +311,13 @@ def quota(provider_name: str = "codex", refresh: bool = False, session_id: str =
     if refresh or budget.read_claude(session_id).get("status") in {"unknown", "stale"}:
       budget.refresh_cli(force=refresh)
     return budget.read_claude(session_id)
+  profile = {}
+  if provider["kind"] == "antigravity":
+    import agy_account
+    profile = agy_account.resolve(provider)
   cache_name = "quota-" + st.key(provider_name) + ".json"
   cached = st.read(cache_name)
-  if not refresh and cached and time.time() - cached["observed_at"] < 60:
+  if not refresh and cached and cached.get("agy_account_id") == profile.get("id") and time.time() - cached["observed_at"] < 60:
     return cached
   try:
     if provider["kind"] == "codex":
@@ -324,7 +329,7 @@ def quota(provider_name: str = "codex", refresh: bool = False, session_id: str =
         raw.pop("accountId", None)
     elif provider["kind"] == "antigravity":
       import agy_worker
-      raw = agy_worker.subscription_usage(provider)
+      raw = agy_worker.subscription_usage(provider, profile)
     elif provider["kind"] == "anthropic" and provider.get("balance_url"):
       raw = credentials.get_json(provider, provider["balance_url"])
     else:
@@ -333,6 +338,8 @@ def quota(provider_name: str = "codex", refresh: bool = False, session_id: str =
   except Exception as exc:
     value = {"status": "unknown", "observed_at": time.time(), "provider": provider_name,
              "reason": str(exc)}
+  if profile:
+    value.update(agy_account_id=profile["id"], account_alias=profile["alias"])
   st.write(cache_name, value)
   return value
 
@@ -430,7 +437,7 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
           "configuration": str(st.root() / "config.json"), "default_for_new_sessions": cfg.get("default_mode", "off")}
 
 
-def validate_config(cfg: dict[str, Any]) -> None:
+def validate_config(cfg: dict[str, Any], *, check_bridge_credentials: bool = True) -> None:
   """Validate config before committing any change; never store credential values."""
   mode = cfg.get("default_mode", "off")
   if not isinstance(mode, str) or mode not in {"off", "manual", "auto"}:
@@ -463,7 +470,12 @@ def validate_config(cfg: dict[str, Any]) -> None:
   for name, provider in cfg["providers"].items():
     st.key(name)
     allowed = {"kind", "enabled", "command", "models", "efforts", "base_url", "api_key_env", "balance_url",
-               "models_url", "bridge_account", "bridge_state_dir", "is_default", "deny_models", "default_model"}
+               "models_url", "bridge_account", "bridge_state_dir", "is_default", "deny_models", "default_model", "agy_account"}
+    if "agy_account" in provider:
+      import agy_account
+      if provider.get("kind") != "antigravity":
+        raise ValueError("agy_account requires Antigravity")
+      agy_account.validate(provider["agy_account"])
     if set(provider) - allowed:
       raise ValueError("Unknown provider fields; secrets must use api_key_env")
     dispatch_policy.validate({"deny_models": provider.get("deny_models", [])})
@@ -489,7 +501,8 @@ def validate_config(cfg: dict[str, Any]) -> None:
       if provider.get("bridge_account"):
         if provider.get("api_key_env") or not provider.get("bridge_state_dir"):
           raise ValueError("Bridge authentication must have a state directory and cannot mix auth sources")
-        credentials.bridge(provider)
+        if check_bridge_credentials:
+          credentials.bridge(provider)
       else:
         env_name = provider.get("api_key_env", "")
         st.key(env_name)
@@ -594,7 +607,13 @@ def configure(section: str = "show", name: str = "", value: dict[str, Any] | Non
       cfg["model_tiers"] = {**cfg.get("model_tiers", {}), **value}
     else:
       raise ValueError("section must be show/agents/providers/limits/routing/defaults/model_tiers/model_policy")
-    validate_config(cfg)
+    # A selector-only update never changes the credentials of unrelated API providers.
+    account_only = (section == "providers" and set(value or {}) == {"agy_account"}
+                    and cfg["providers"][name].get("kind") == "antigravity")
+    validate_config(cfg, check_bridge_credentials=not account_only)
+    if account_only:
+      import agy_account
+      agy_account.resolve(cfg["providers"][name])
     st.write("config.json", cfg)
   return cfg
 
@@ -607,7 +626,7 @@ def automatic_allowed(role: dict[str, Any], workflow: str, workspace: str) -> bo
 
 
 def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
-           model: str, effort: str) -> None:
+           model: str, effort: str) -> str | None:
   """Require an explicit, supported model-effort pair for every task."""
   for field, selected in (("models", model), ("efforts", effort)):
     if field in agent and selected not in agent[field]:
@@ -637,6 +656,7 @@ def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
       )
       if levels and effort not in levels:
         raise ValueError("Provider model does not support this effort: " + ", ".join(levels))
+  return data.get("agy_account_id")
 
 
 def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
@@ -647,7 +667,7 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
     "workflow", "blind_context", "review_gate", "estimated_lines", "blind_context_warning",
     "created_at", "finished_at", "cwd", "source_cwd", "thread_id", "turn_id", "error", "result",
     "report_source", "trace_message_count", "trace_storage_failed", "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
-    "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "agy_session", "allow_commit",
+    "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "agy_session", "account_alias", "allow_commit",
     "git_commit", "runtime_image", "timeout_warning", "auto_extend", "auto_extension", "runtime_stop_detail", "workspace_setup", "recovery",
     "await_completion", "delivery_check", "execution_environment", "selection", "source_inputs",
     "source_snapshot", "task_profile", "task_assessment", "worker_wait", "worker_wait_total_seconds",
@@ -1592,10 +1612,15 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   rejection = dispatch_policy.reason(model, role, provider, escalate, last_attempt, cfg, complexity=complexity)
   if rejection:
     raise ValueError(rejection)
-  choose(role, provider, provider_name, model, effort)
+  catalog_identity = choose(role, provider, provider_name, model, effort)
   quota_snapshot = quota(provider_name, session_id=session_id)
   if provider["kind"] == "antigravity":
     import agy_worker
+    if catalog_identity != quota_snapshot.get("agy_account_id"):
+      raise ValueError("AGY account changed between catalog and quota check; replan")
+    prior_account = wake_parent or previous
+    if prior_account and prior_account.get("agy_account_id") != catalog_identity:
+      raise ValueError("AGY continuation requires the original account")
     agy_worker.check_subscription(quota_snapshot, model, cfg["quota_reserve_percent"])
   if quota_snapshot.get("status") == "limited" and quota_snapshot.get("model") == model:
     raise ValueError("Provider recently reported this model's limit: " + str(quota_snapshot.get("reason")))
@@ -1682,6 +1707,8 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
            "resume_job": resume_job, "thread_id": previous["thread_id"] if previous else None,
            "backend_config_dir": previous.get("backend_config_dir") if previous else None,
            "usage_before": usage_baseline}
+  if provider["kind"] == "antigravity" and catalog_identity:
+    value.update(agy_account_id=catalog_identity, account_alias=quota_snapshot["account_alias"])
   if auto_extend is not None:
     value["auto_extend"] = auto_extend
   if request_id is not None:

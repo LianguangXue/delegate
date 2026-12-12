@@ -3,6 +3,10 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.7
+
+- Bind AGY discovery, subscription checks, execution and history to the verified Cursor extension profile or a fixed Switch Bridge alias. Reject queued launches after an identity change.
+
 ## delegate 0.35.6
 
 - AGY worker sessions explicitly disable AI credit overages. Check native subscription windows during automatic planning, admission and before inference.

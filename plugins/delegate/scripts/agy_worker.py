@@ -12,6 +12,7 @@ import tempfile
 import time
 
 import agy_history
+import agy_account
 import capabilities
 import credentials
 import diagnostics
@@ -121,10 +122,11 @@ def _resolve_binary(command: str, env: dict[str, str] | None = None) -> str:
 SUBSCRIPTION_SETTINGS = '{"useG1Credits":false}'
 
 
-def subscription_usage(provider: dict[str, Any]) -> dict:
+def subscription_usage(provider: dict[str, Any], profile: dict | None = None) -> dict:
   """Read only subscription windows from the same native CLI used for inference."""
-  binary = _resolve_binary(provider.get("command") or "agy")
-  env = dict(os.environ, DELEGATE_WORKER="1")
+  profile = agy_account.resolve(provider) if profile is None else profile
+  binary = profile.get("binary") or _resolve_binary(provider.get("command") or "agy")
+  env = dict(agy_account.environment(profile), DELEGATE_WORKER="1")
   env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
   env.pop("DELEGATE_CALLER_HOST", None)
   probe = subprocess.run([binary, "--settings", SUBSCRIPTION_SETTINGS, "usage", "--json"],
@@ -248,6 +250,7 @@ def _cache_identity(provider: dict[str, Any], efforts: list[str]) -> tuple[str, 
   payload = json.dumps(
     {
       "schema": 2,
+      "account_id": provider.get("account_id"),
       "command": provider.get("command") or "agy",
       "models": provider.get("models") or [],
       "efforts": efforts,
@@ -273,7 +276,8 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
   efforts = list(provider.get("efforts") or DEFAULT_EFFORTS)
   allowlist = [m for m in (provider.get("models") or []) if isinstance(m, str) and m.strip()]
   ttl = int(provider.get("catalog_ttl_seconds") or CATALOG_TTL_SECONDS)
-  mem_key, disk_name = _cache_identity(provider, efforts)
+  profile = agy_account.resolve(provider)
+  mem_key, disk_name = _cache_identity({**provider, "account_id":profile.get("id")}, efforts)
   now = time.time()
 
   if not refresh:
@@ -287,8 +291,8 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
       _MEMORY_CACHE[mem_key] = copy.deepcopy(disk_hit)
       return copy.deepcopy(disk_hit)
 
-  cmd = _resolve_binary(str(provider.get("command") or "agy"))
-  env = {**os.environ, "NO_COLOR": "1", "TERM": "dumb", "DELEGATE_WORKER": "1"}
+  cmd = profile.get("binary") or _resolve_binary(str(provider.get("command") or "agy"))
+  env = {**agy_account.environment(profile), "NO_COLOR": "1", "TERM": "dumb", "DELEGATE_WORKER": "1"}
   discovered: list[dict[str, Any]] = []
   source = "agy models"
   try:
@@ -341,6 +345,7 @@ def catalog(provider: dict[str, Any], refresh: bool = False) -> dict[str, Any]:
   ]
   value: dict[str, Any] = {
     "provider_kind": "antigravity",
+    "agy_account_id": profile.get("id"), "account_alias": profile.get("alias", "cli"),
     "models": models_list,
     "efforts": efforts,
     "default_model": default_model,
@@ -430,7 +435,9 @@ def build_command(
   if not isinstance(prompt, str) or not prompt.strip():
     raise ValueError("Antigravity prompt must be a non-empty string")
   perms = _resolve_job_permissions(job, agent)
-  env = dict(os.environ)
+  profile = agy_account.resolve(provider)
+  agy_account.check(job, profile)
+  env = agy_account.environment(profile)
   env.pop("DELEGATE_CALLER_HOST", None)
   env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
   env["DELEGATE_WORKER"] = "1"
@@ -463,7 +470,7 @@ def build_command(
   else:
     raise ValueError("Unsupported worker permissions: " + str(perms))
 
-  binary = _resolve_binary(str(provider.get("command") or "agy"), env=env)
+  binary = profile.get("binary") or _resolve_binary(str(provider.get("command") or "agy"), env=env)
   argv: list[str] = [binary, "-p", prompt, "--output-format", "json", "--disable-slash-commands",
                      "--settings", SUBSCRIPTION_SETTINGS]
   model = job.get("model") or agent.get("default_model") or provider.get("default_model")
@@ -735,10 +742,13 @@ def run_agy(job: dict[str, Any], agent: dict[str, Any], provider: dict[str, Any]
         before_spawn()
       if tracked and job_id:
         started_at = time.time()
+        profile = agy_account.resolve(provider)
+        agy_account.check(job, profile)
+        root = agy_account.history_root(profile)
         if resume_id:
-          agy_history.restore(job, resume_id)
+          agy_history.restore(job, resume_id, root)
         st.update_job(job_id, backend_starting=True, inference_state="attempted", inference_attempted_at=started_at,
-                      agy_history_origin={"root":str(agy_history.default_root()), "started_at":started_at,
+                      agy_history_origin={"root":str(root), "started_at":started_at,
                                           "parent_id":os.environ.get("ANTIGRAVITY_CONVERSATION_ID")})
       try:
         proc = subprocess.Popen(

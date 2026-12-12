@@ -2,7 +2,7 @@
 
 [中文首页](../README.zh-CN.md) · [AGY 主会话与子任务](ANTIGRAVITY.zh-CN.md)
 
-当前实现：delegate 0.35.6；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
+当前实现：delegate 0.35.7；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
 
 持久排队、重复唤醒与定期回收使用独立用户级调度器。先旁路核对，再启用正式派发。[数据库选择、安装与回退](LIFECYCLE.zh-CN.md)。
 
