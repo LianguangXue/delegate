@@ -15,13 +15,23 @@ import time
 import storage as st
 from lifecycle import identity, stop_owned
 
+# Routing advice keeps the last known quota sample this long so a sampling gap does not flip the mode.
+QUOTA_HOLD_SECONDS = 900
 DEFAULTS = {"fast_trial_percent": st.DEFAULT_CONFIG["routing"]["fast_trial_percent"],
             "objective": st.DEFAULT_CONFIG["routing"]["objective"], "claude_low_remaining_percent": 20, "claude_critical_remaining_percent": 5,
             "prefer_external_when_unknown": True}
 
 
-def read_claude(session_id: str = "") -> dict[str, Any]:
-  """Return only fresh session-matched evidence; never infer quota from context tokens."""
+def read_claude(session_id: str = "", hold_seconds: float = 0) -> dict[str, Any]:
+  """Return session-matched evidence; never infer quota from context tokens.
+
+  Args:
+    session_id: Parent session whose scoped sample is preferred.
+    hold_seconds: Keep a known sample usable this long after observation even past its TTL (routing advice only).
+
+  Returns:
+    The newest known sample, else the newest sample marked stale, else an unknown record.
+  """
   candidates = [st.read("claude-usage.json")]
   scoped = None
   if session_id:
@@ -33,7 +43,7 @@ def read_claude(session_id: str = "") -> dict[str, Any]:
   values = []
   for value in candidates:
     if value is not None:
-      if time.time() - value.get("observed_at", 0) > value.get("ttl_seconds", 300):
+      if time.time() - value.get("observed_at", 0) > max(value.get("ttl_seconds", 300), hold_seconds):
         value = dict(value, status="stale")
       values.append(value)
   if not values:
@@ -190,9 +200,9 @@ def recommendation(session_id: str) -> dict[str, Any]:
   state = st.session(session_id)
   cfg = st.config()
   policy = {**DEFAULTS, **cfg.get("routing", {})}
-  claude = read_claude(session_id)
+  claude = read_claude(session_id, hold_seconds=QUOTA_HOLD_SECONDS)
   codex = st.read("quota-codex.json", {"status": "unknown"})
-  if time.time() - codex.get("observed_at", 0) > 300:
+  if time.time() - codex.get("observed_at", 0) > QUOTA_HOLD_SECONDS:  # Codex samples are fresh for 300 s.
     codex = dict(codex, status="stale" if codex.get("observed_at") else "unknown")
   cr, xr = remaining(claude, "claude"), remaining(codex, "codex")
   pool = state.get("agents")
@@ -233,6 +243,7 @@ def recommendation(session_id: str) -> dict[str, Any]:
     mode, reason = "external-preferred", "Claude has less relative headroom than Codex; prefer suitable external roles."
   return {"mode": mode, "objective": policy["objective"], "reason": reason, "claude_remaining_percent": cr, "codex_remaining_percent": xr,
           "claude_quota": claude, "codex_quota_status": codex.get("status"), "external_agents": external,
+          "quota_held": {"claude": _held(claude), "codex": _held(codex, 300)},
           "limits": policy, "scope": "current-session", "enforcement": "routing advice; explicit user selections prevail"}
 
 
@@ -248,14 +259,44 @@ def report(session_id: str, claude_remaining_percent: float | None = None,
   return recommendation(session_id)
 
 
+def _held(sample: dict[str, Any], ttl: float | None = None) -> bool:
+  """Whether a known sample used for routing is past its own freshness TTL (kept by the hold window)."""
+  if sample.get("status") not in {"known", "limited"}:
+    return False
+  limit = sample.get("ttl_seconds", 300) if ttl is None else ttl
+  return time.time() - sample.get("observed_at", 0) > limit
+
+
+def claude_level(remaining_percent: float | None, limits: dict[str, Any]) -> str:
+  """Bucket Claude headroom by the routing thresholds that can change advice.
+
+  Args:
+    remaining_percent: Remaining Claude quota, or None when unknown.
+    limits: Routing policy with ``claude_critical_remaining_percent`` and ``claude_low_remaining_percent``.
+
+  Returns:
+    ``unknown``, ``critical``, ``low`` or ``normal``.
+  """
+  if remaining_percent is None:
+    return "unknown"
+  if remaining_percent <= limits["claude_critical_remaining_percent"]:
+    return "critical"
+  if remaining_percent <= limits["claude_low_remaining_percent"]:
+    return "low"
+  return "normal"
+
+
 def notice(session_id: str) -> tuple[str, str]:
   """Provide concise, deduplicatable routing context for Claude's next decision."""
   value = recommendation(session_id)
-  signature = json.dumps({k: value[k] for k in (
+  shown = json.dumps({k: value[k] for k in (
     "mode", "claude_remaining_percent", "codex_remaining_percent", "external_agents"
   )})
+  # Re-announce only when the advice changes, not on every percentage tick.
+  signature = json.dumps({"mode": value["mode"], "external_agents": sorted(value["external_agents"]),
+                          "claude_level": claude_level(value["claude_remaining_percent"], value["limits"])})
   text = (
-    "Quota routing " + signature + ": " + value["reason"] + " "
+    "Quota routing " + shown + ": " + value["reason"] + " "
     "Under external-preferred/handoff, delegate most independent stages while keeping acceptance in main; "
     "avoid duplicate work or Claude-native subagents. Choose model/effort for expected total cost and query "
     "delegate_budget for raw evidence."

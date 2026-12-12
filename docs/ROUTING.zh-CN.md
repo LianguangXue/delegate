@@ -90,6 +90,13 @@ hook 都要求主 agent 先评估再分发；插件根据结构化评估执行�
 
 ## 工具、额度和失败处理
 
+hook 里的 `Quota routing` 提示只在建议变化时重发：模式、可用外部角色，或 Claude 额度跨过
+低／危急阈值（或在已知与未知之间切换）。百分比的小幅变化不再触发重发。为避免采样间隙让
+模式来回切换，路由建议（hook 提示、statusline 的模式、`delegate_control` 的路由和
+`delegate_budget`）在样本过期后仍沿用最后一次已知的 Claude／Codex 额度最多 15 分钟；窗口重置后
+的旧样本照常作废。沿用中的样本在 `delegate_budget` 结果里标为 `quota_held`。statusline 的额度
+数字和 `delegate_control` 的额度查询仍按原有新鲜度显示，因此可能出现“模式 balanced、额度 unknown”。
+
 `validation=tests/replay` 或 `requires_shell=true` 要求能执行命令的角色。未显式选择
 `permissions="workspace-shell"` 时，Claude／Anthropic-compatible workers 仅保留文件工具，
 因此默认自动路由会排除它们，不会把执行任务转成主 agent 的额外测试工作；显式传入

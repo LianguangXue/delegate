@@ -2,7 +2,7 @@
 
 A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.35.1. Activation is configurable; new installations default off.
+Version 0.35.2. Activation is configurable; new installations default off.
 
 Finished worker conversations are archived separately from the task report. Preview interrupted or historical cleanup with `delegate-agent history-repair`. [Conversation repair](docs/LIFECYCLE.zh-CN.md#修复原生对话列表)
 
@@ -173,8 +173,12 @@ Nothing automatically merges or publishes changes. Local worktree commits can be
 Completed Codex and Claude/API conversations are archived recoverably. Explicit
 resume restores the exact conversation and completion archives it again. Job results
 and worktrees remain available. Completion hooks use asyncRewake where supported,
-and Stop guards request missing results. Pending notices replay on session start
-until collection. Collection is distinct from acceptance. A closed host cannot be
+and Stop guards request missing results. Hook notices are bounded: awaited results of
+the open task retry with backoff (about an hour, then replay on session start); detached
+or earlier-task results are announced once and then summarized in one session-start
+line. Hook replay ends 7 days after a job finishes; every job stays listed and
+collectable, and the Stop guard still reports required results. Collection is
+distinct from acceptance. A closed host cannot be
 woken; reopen it and inspect the task records. Explicit background work can detach.
 
 ## Providers and credentials

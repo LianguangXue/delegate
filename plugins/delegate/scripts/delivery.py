@@ -74,8 +74,102 @@ def record_tool_reply(name: str, value: Any, text: str) -> None:
     record_reply(jid, len(text.encode()), bool(value.get("result_delivery_complete")))
 
 
-def notice(job_id: str, force: bool = False) -> str:
-  """Return a stable completion event for retry, or silence after collection/cooldown."""
+# Waits before retry attempts 2..7 of an uncollected required result; afterwards only session replay remains.
+RETRY_DELAYS = (60, 120, 240, 480, 960, 1800)
+# Uncollected results older than this leave hook replay and the session summary; delegate_job list and the Stop
+# guard for required work still report them.
+SUMMARY_WINDOW_SECONDS = 7 * 86400
+SUMMARY_IDS = 5
+
+
+def tier(job: dict[str, Any], active_task: str | None) -> str:
+  """Classify how persistently an uncollected result is announced to its parent.
+
+  Args:
+    job: Job record.
+    active_task: The parent session's open task ID, if any.
+
+  Returns:
+    ``required`` for awaited work of the open task (bounded retries), ``detached`` for explicit background work
+    (announced once), otherwise ``background`` (announced once, then summarized on session start).
+  """
+  if job.get("await_completion", True) is False:
+    return "detached"
+  if active_task and job.get("task_id") == active_task:
+    return "required"
+  return "background"
+
+
+def finished_at(job: dict[str, Any]) -> float | None:
+  """Return when a job stopped, falling back to its creation time for legacy records.
+
+  Args:
+    job: Job record.
+
+  Returns:
+    A positive timestamp, or None when the record carries none.
+  """
+  for key in ("finished_at", "execution_finished_at", "created_at"):
+    value = job.get(key)
+    if type(value) in (int, float) and value > 0:
+      return float(value)
+  return None
+
+
+def expired(job: dict[str, Any], now: float) -> bool:
+  """Whether a result is past the hook replay window.
+
+  Args:
+    job: Job record; callers apply this only to statuses outside ``ACTIVE``.
+    now: Current time.
+
+  Returns:
+    True when the job stopped more than ``SUMMARY_WINDOW_SECONDS`` ago.
+  """
+  stopped = finished_at(job)
+  return stopped is not None and now - stopped > SUMMARY_WINDOW_SECONDS
+
+
+def _due(job: dict[str, Any], record: dict[str, Any], now: float, force: bool, retry: bool) -> bool:
+  if job["status"] in ACTIVE - {"orphaned"} or job.get("collected_at"):
+    return False
+  attempts = record.get("attempts", 0)
+  # A new terminal status (for example orphaned -> cancelled) is a new event; legacy records lack the field.
+  if force or attempts == 0 or record.get("notified_status", job["status"]) != job["status"]:
+    return True
+  if not retry or attempts > len(RETRY_DELAYS):
+    return False
+  return now - record.get("last_attempt_at", 0) >= RETRY_DELAYS[attempts - 1]
+
+
+def due(job_id: str, force: bool = False, retry: bool = True) -> bool:
+  """Report whether ``notice`` would emit now, without recording an attempt.
+
+  Args:
+    job_id: Job to check.
+    force: Same meaning as in ``notice``.
+    retry: Same meaning as in ``notice``.
+
+  Returns:
+    True when ``notice`` with the same arguments would return text.
+  """
+  with st.locked():
+    job = st.job(job_id)
+    record = st.read("delivery-" + st.key(job_id) + ".json", {"attempts": 0})
+    return _due(job, record, time.time(), force, retry)
+
+
+def notice(job_id: str, force: bool = False, retry: bool = True) -> str:
+  """Return a stable completion event until collection, with bounded announcement attempts.
+
+  Args:
+    job_id: Job to announce.
+    force: Replay regardless of attempts (session start for required work).
+    retry: Allow backoff retries after the first announcement; ``False`` announces once.
+
+  Returns:
+    The notice text, or an empty string when the job is running, collected, or not due.
+  """
   with st.locked():
     job = st.job(job_id)
     if job["status"] in ACTIVE - {"orphaned"}:
@@ -87,10 +181,35 @@ def notice(job_id: str, force: bool = False) -> str:
       st.write(name, record)
       return ""
     now = time.time()
-    if not force and now - record.get("last_attempt_at", 0) < 60:
+    if not _due(job, record, now, force, retry):
       return ""
-    record.update(status="pending", last_attempt_at=now, attempts=record["attempts"] + 1)
+    record.update(status="pending", last_attempt_at=now, attempts=record["attempts"] + 1,
+                  notified_status=job["status"])
     st.write(name, record)
     return (record["event_id"] + ": delegate job " + job_id + " has status " + job["status"] +
             "; retrieve delegate_job result and follow next_result_call until result_delivery_complete, "
             "then inspect evidence and verify. A notice is not acceptance.")
+
+
+def summary_notice(jobs: list[dict[str, Any]], now: float, after_notices: bool = False) -> str:
+  """Summarize uncollected results in one bounded line.
+
+  Args:
+    jobs: Terminal, uncollected job records inside the summary window.
+    now: Current time for age reporting.
+    after_notices: Whether individual notices precede this line in the same hook output.
+
+  Returns:
+    One line naming at most ``SUMMARY_IDS`` jobs, or an empty string when ``jobs`` is empty.
+  """
+  if not jobs:
+    return ""
+  ordered = sorted(jobs, key=lambda j: finished_at(j) or now, reverse=True)
+  ids = ", ".join(j["id"] + " (" + j["status"] + ")" for j in ordered[:SUMMARY_IDS])
+  more = " and " + str(len(ordered) - SUMMARY_IDS) + " more" if len(ordered) > SUMMARY_IDS else ""
+  oldest = max((now - (finished_at(j) or now)) / 86400 for j in ordered)
+  more_word = "more " if after_notices else ""
+  return (f"Uncollected delegate results: {len(ordered)} {more_word}finished job(s) from the last 7 days "
+          f"(oldest {oldest:.1f}d): {ids}{more}. Before relying on one, call delegate_job(action='result', job_id=...) "
+          "and follow next_result_call until result_delivery_complete; delegate_job(action='list') shows all jobs. "
+          "A notice is not acceptance.")

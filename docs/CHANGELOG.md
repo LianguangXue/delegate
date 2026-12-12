@@ -3,6 +3,11 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.2
+
+- Bound hook completion notices: awaited results of the open task retry with backoff (7 attempts, about an hour) and then replay only on session start; detached and earlier-task results are announced once and summarized in one session-start line; hook replay ends 7 days after a job finishes (the Stop guard and delegate_job list still report it); each hook caps completion-notice text at about 2,000 characters and defers the rest; a new terminal status (for example orphaned to cancelled) is announced again. Collection and acceptance rules are unchanged. Previously every uncollected job was re-announced every 60 seconds without limit (one session accumulated about 45 MB of repeated notices).
+- `Quota routing` advice re-announces only when mode, eligible roles or the Claude threshold level change, and routing holds the last known Claude/Codex sample for up to 15 minutes (reported as `quota_held`) so sampling gaps no longer flip the mode.
+
 ## delegate 0.35.1
 
 - Archive worker conversations after the backend stops, retain receipts, and retry interrupted archives with the scheduler or `delegate-agent history-repair`.

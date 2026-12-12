@@ -15,7 +15,7 @@ Keep `delegate` and `am` independently managed. Never claim an `am` lease or mar
   - `handoff sync`: `delegate_handoff(action="sync", ...)` — retries delivery after `am` becomes available.
 - Bound sessions export on worker completion and relevant parent hooks. Snapshots contain work-item/attempt IDs, acceptance, status/review, evidence, and artifact/archive paths. Pending syncs stay durable for retry; old snapshots cannot overwrite newer ones.
 - Successors read context via `am brief --task <id>` and `am delegate report --task <id>` (context/evidence only, never authorization to steal a lease or repeat external actions).
-- Completion notices carry a stable ID and replay on session start until collected (collection is separate from acceptance). Never launch replacement work merely because a repeated completion notice arrived.
+- Completion notices carry a stable ID. Awaited results of the open task retry with backoff and replay on session start until collected; detached or earlier-task results are announced once, then appear in one session-start summary; hook replay ends 7 days after a job finishes (collection is separate from acceptance; `delegate_job(action='list')` shows every job). Never launch replacement work merely because a repeated completion notice arrived.
 
 ### Verified Handoff Checkpoints (`delegate_inspect`)
 

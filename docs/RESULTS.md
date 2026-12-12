@@ -72,6 +72,16 @@ task remains open and the result remains required. Completion emits the stable n
 that asks the main agent to collect and review all pages. Uncollected notices can replay;
 their event ID does not mean the output has been accepted.
 
+Hook replay is bounded by tier. An awaited job of the open task is announced, then
+retried after 1, 2, 4, 8, 16 and 30 minutes, and afterwards only on session start
+(startup, resume, compaction). A detached job, or one from an earlier task, is announced
+once; session start then lists such results in a single line (newest five IDs plus a
+count). One hook emits at most about 2,000 characters of completion notices: later
+hooks carry the rest, and on session start the overflow joins the summary line. Hook
+replay of any job ends 7 days after it finishes. None of this
+collects or accepts a job: `delegate_job(action='list')` still shows every job, and the
+Stop guard for required results is unchanged.
+
 The receipt's `completion` field exposes `watcher_active`, `stop_may_defer`, the waiting
 command and stdin payload. A receipt may precede hook startup, so `watcher_active=false`
 does not claim notification is already armed. A flag alone never suppresses Stop.
@@ -108,7 +118,7 @@ an undelivered required job does not make its task complete. A completed review 
 pending acceptance until the parent checks its evidence.
 
 Automatic wake depends on a running, supporting host. Closing the session cannot wake
-it later; completion notices remain durable for the next interaction/session. No
+it later; required-result notices remain durable for the next interaction/session. No
 delegate job is killed or automatically rerun by notification bookkeeping. Existing
 MCP servers and hooks retain their loaded versions: reload/start a new session, or use
 the current fixed CLI with the same session ID. Old partial-result markers are repaired

@@ -35,6 +35,9 @@ import routing_policy as policy
 import persistent_tasks
 import runtime_gate
 
+# Per-hook cap on completion-notice text; the rest is announced by later hooks without losing records.
+NOTICE_CHAR_BUDGET = 2000
+
 TOOL_FUNCTIONS = {
   "delegate_loop": persistent_tasks.manage,
   "delegate_host": hosts.connect,
@@ -541,15 +544,41 @@ def hook(payload: dict[str, Any]) -> dict[str, Any]:
   candidates = list(dict.fromkeys([*state.get("pending_jobs", []),
     *(jid for jid in state["jobs"] if jid not in known)]))
   settled: set[str] = set()
+  now = time.time()
+  notice_chars = 0
+  deferred = 0
+  summarized = []
   for job_id in candidates:
     reconciled = service.reconcile(job_id)
     if warning := delivery.claim_parent_deadline(reconciled, session_id, "claude"):
       notes.append(delivery.parent_deadline_notice(job_id, session_id, warning))
-    note = delivery.notice(job_id, force=event == "SessionStart")
+    terminal = reconciled["status"] not in service.ACTIVE - {"orphaned"}
+    if terminal and reconciled.get("collected_at"):
+      if reconciled["status"] not in service.ACTIVE:
+        settled.add(job_id)
+      delivery.notice(job_id)  # Records acknowledgement; collected results never re-announce.
+      continue
+    tier = delivery.tier(reconciled, state.get("active_task"))
+    if reconciled["status"] not in service.ACTIVE and delivery.expired(reconciled, now):
+      settled.add(job_id)  # Outside the replay window; delegate_job list and the Stop guard still report it.
+      continue
+    if terminal and event == "SessionStart" and (tier != "required" or notice_chars >= NOTICE_CHAR_BUDGET):
+      summarized.append(reconciled)  # One bounded line instead of one notice per job.
+      delivery.notice(job_id, retry=False)  # The summary is this job's announcement; text is not repeated.
+      continue
+    force, retry = event == "SessionStart", tier == "required"
+    if notice_chars >= NOTICE_CHAR_BUDGET:
+      deferred += delivery.due(job_id, force=force, retry=retry)  # Left unrecorded for the next hook.
+      continue
+    note = delivery.notice(job_id, force=force, retry=retry)
     if note:
       notes.append(note)
-    if reconciled["status"] not in service.ACTIVE and reconciled.get("collected_at"):
-      settled.add(job_id)
+      notice_chars += len(note)
+  if deferred:
+    notes.append(str(deferred) + " more delegate completion notice(s) are queued for later hooks; "
+                 "delegate_job(action='list') shows every job now.")
+  if summary := delivery.summary_notice(summarized, now, after_notices=notice_chars > 0):
+    notes.append(summary)
   if settled or state.get("pending_jobs_seen") != state["jobs"] or "pending_jobs" not in state:
     with st.locked():
       current = st.session(session_id)
