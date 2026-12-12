@@ -84,6 +84,10 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
   lane = {0: "simple", 1: "standard", 2: "complex"}[desired[0]]
   default_name = (role or {}).get("default_model") or (provider or {}).get("default_model")
   options = []
+  subscription_error = None
+  if provider["kind"] == "antigravity" and model == "auto":
+    import agy_worker
+    subscription = service.quota(provider_name)
   for row in rows:
     name = row.get("model", row.get("id"))
     if dispatch_policy.reason(name, role, provider, escalate, previous, complexity=complexity):
@@ -94,6 +98,12 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
       continue
     if role.get("models") is not None and name not in role["models"]:
       continue
+    if provider["kind"] == "antigravity" and model == "auto":
+      try:
+        agy_worker.check_subscription(subscription, name, st.config()["quota_reserve_percent"])
+      except ValueError as exc:
+        subscription_error = exc
+        continue
     if service.model_cooldown(provider_name, name):
       continue
     level = effective_tier(
@@ -120,6 +130,8 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
       options.append((abs(level - desired[0]), pref, default_rank, gen,
                       abs(EFFORTS.index(candidate) - EFFORTS.index(desired[1])),
                       EFFORTS.index(candidate), name, candidate))
+  if not options and subscription_error:
+    raise subscription_error
   if not options:
     raise ValueError(
       "No allowed model/effort pair satisfies this role and complexity; "
@@ -881,10 +893,18 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
       rows = _catalog_rows(provider, catalog)
       default_name = (role or {}).get("default_model") or (provider or {}).get("default_model")
       options = []
+      agy_remaining = {}
       for row in rows:
         model = row.get("model", row.get("id"))
         if requested_model != "auto" and model != requested_model:
           continue
+        if provider["kind"] == "antigravity":
+          import agy_worker
+          try:
+            agy_remaining[model] = agy_worker.check_subscription(quota, model, cfg["quota_reserve_percent"])
+          except ValueError as exc:
+            errors[provider_name] = str(exc)
+            continue
         rejection = dispatch_policy.reason(
           model, role, provider, escalate, previous_jobs[-1] if previous_jobs else None,
           cfg, complexity=task["complexity"], review_gate=effective_review_gate,
@@ -945,6 +965,9 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
           source = "bootstrap"
           expected = startup + handoff + main_tokens + tier_overhead
         quota_pressure = pressures[provider_name]
+        if provider["kind"] == "antigravity":
+          remaining = agy_remaining[model]
+          quota_pressure = {**quota_pressure, "remaining_percent": remaining}
         candidates.append({"action": "delegate", "agent": name, "provider": provider_name, "model": model,
           "provider_default": bool(provider.get("is_default")),
           "default_model_rank": 0 if (default_name and model == default_name) else 1,

@@ -767,6 +767,12 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
     current = st.job(job_id)
     if current.get("cancel_requested"):
       raise InterruptedError("Antigravity worker cancelled before launch")
+    import service
+    sample = service.quota(value["provider_name"], refresh=True, session_id=value["session_id"])
+    agy_worker.check_subscription(sample, value["model"], st.config()["quota_reserve_percent"])
+    current = st.job(job_id)
+    if current.get("cancel_requested"):
+      raise InterruptedError("Antigravity worker cancelled during quota check")
     persistent_tasks.check_child_launch(current)
     check_dispatch(current)
     capabilities.validate_grant(current)
@@ -777,7 +783,13 @@ def antigravity_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
       "Use the supplied evidence and return a final text report in this turn. If evidence is missing, "
       "identify the missing file and the conclusions you cannot verify in the report.\n\n" + prompt)
   agy_job = {**value, "prompt": prompt}
-  result = agy_worker.run_agy(agy_job, value["role"], value["provider"], before_spawn=before_spawn)
+  try:
+    result = agy_worker.run_agy(agy_job, value["role"], value["provider"], before_spawn=before_spawn)
+  except RuntimeError as exc:
+    if "ai credits balance is too low" in str(exc).lower():
+      raise RuntimeError("AGY declined this subscription-only request. AI credit fallback disabled. "
+                         "Check agy usage for the model group and reset time before retrying.") from exc
+    raise
   cli_sid = result.get("cli_session")
   outcome: dict[str, Any] = {
     "status": "completed",

@@ -322,6 +322,9 @@ def quota(provider_name: str = "codex", refresh: bool = False, session_id: str =
           raise ValueError("Codex must be logged in with ChatGPT; API fallback is disabled")
         raw = rpc.call("account/rateLimits/read")
         raw.pop("accountId", None)
+    elif provider["kind"] == "antigravity":
+      import agy_worker
+      raw = agy_worker.subscription_usage(provider)
     elif provider["kind"] == "anthropic" and provider.get("balance_url"):
       raw = credentials.get_json(provider, provider["balance_url"])
     else:
@@ -1591,6 +1594,9 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     raise ValueError(rejection)
   choose(role, provider, provider_name, model, effort)
   quota_snapshot = quota(provider_name, session_id=session_id)
+  if provider["kind"] == "antigravity":
+    import agy_worker
+    agy_worker.check_subscription(quota_snapshot, model, cfg["quota_reserve_percent"])
   if quota_snapshot.get("status") == "limited" and quota_snapshot.get("model") == model:
     raise ValueError("Provider recently reported this model's limit: " + str(quota_snapshot.get("reason")))
   if provider["kind"] == "codex":

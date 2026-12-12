@@ -118,6 +118,57 @@ def _resolve_binary(command: str, env: dict[str, str] | None = None) -> str:
   return raw
 
 
+SUBSCRIPTION_SETTINGS = '{"useG1Credits":false}'
+
+
+def subscription_usage(provider: dict[str, Any]) -> dict:
+  """Read only subscription windows from the same native CLI used for inference."""
+  binary = _resolve_binary(provider.get("command") or "agy")
+  env = dict(os.environ, DELEGATE_WORKER="1")
+  env.pop("ANTIGRAVITY_CONVERSATION_ID", None)
+  env.pop("DELEGATE_CALLER_HOST", None)
+  probe = subprocess.run([binary, "--settings", SUBSCRIPTION_SETTINGS, "usage", "--json"],
+                         capture_output=True, text=True, timeout=12, env=env)
+  if probe.returncode:
+    raise ValueError("AGY subscription lookup failed; check agy usage --json")
+  payload = json.loads(probe.stdout)
+  if payload.get("status") != "SUCCESS":
+    raise ValueError("AGY subscription unavailable")
+  windows = {}
+  for group in payload["command"]["data"]["groups"]:
+    for row in group["buckets"]:
+      key = row.get("id")
+      fraction = row.get("remaining_fraction")
+      if (key not in {"gemini-weekly", "gemini-5h", "3p-weekly", "3p-5h"} or row.get("disabled")
+          or type(fraction) not in (int, float) or not 0 <= fraction <= 1):
+        continue
+      windows[key] = {"remaining_percent": fraction * 100, "reset_time": row.get("reset_time")}
+  if not windows:
+    raise ValueError("No active AGY subscription windows reported")
+  return {"billing": "subscription_only", "windows": windows}
+
+
+def check_subscription(sample: dict, model: str, reserve: float) -> float | None:
+  """Apply the reserve to the requested native model group, never to unrelated pools."""
+  if model.startswith("gemini-"):
+    prefix = "gemini-"
+  elif model.startswith(("claude-", "gpt-")):
+    prefix = "3p-"
+  else:
+    return None
+  windows = (sample.get("data") or {}).get("windows") or {}
+  active = [(row["remaining_percent"], key, row.get("reset_time"))
+            for key, row in windows.items() if key.startswith(prefix)]
+  if not active:
+    return None  # Native per-invocation settings still prohibit overage.
+  blocked = [(key, reset) for percent, key, reset in active if percent <= reserve]
+  if blocked:
+    detail = ", ".join(key + " reset=" + (reset or "unknown") for key, reset in blocked)
+    raise ValueError(f"AGY subscription quota for {model} at/below reserve ({reserve}%). "
+                     f"{detail}. AI credit fallback disabled. Wait for reset and check agy usage.")
+  return min(percent for percent, _, _ in active)
+
+
 def pinned_effort(model: str) -> str | None:
   """Native Gemini variant IDs encode a fixed effort in their final component."""
   suffix = model.rsplit("-", 1)[-1]
@@ -413,7 +464,8 @@ def build_command(
     raise ValueError("Unsupported worker permissions: " + str(perms))
 
   binary = _resolve_binary(str(provider.get("command") or "agy"), env=env)
-  argv: list[str] = [binary, "-p", prompt, "--output-format", "json", "--disable-slash-commands"]
+  argv: list[str] = [binary, "-p", prompt, "--output-format", "json", "--disable-slash-commands",
+                     "--settings", SUBSCRIPTION_SETTINGS]
   model = job.get("model") or agent.get("default_model") or provider.get("default_model")
   if isinstance(model, str) and model.strip() and model.strip() != "auto":
     argv.extend(["--model", model.strip()])

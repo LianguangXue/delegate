@@ -216,6 +216,32 @@ class AgyWorkerTests(unittest.TestCase):
     with self.assertRaisesRegex(RuntimeError, "unreadable JSON"):
       agy_worker.parse_output('{"status":"SUCCESS","response":"', {})
 
+  def test_subscription_windows_are_separate_and_disabled_windows_are_ignored(self):
+    rows = [{"id":"gemini-weekly", "remaining_fraction":0, "reset_time":"2026-12-13T02:31:10Z"},
+            {"id":"gemini-5h", "remaining_fraction":0, "disabled":True},
+            {"id":"3p-weekly", "remaining_fraction":1}]
+    payload = {"status":"SUCCESS", "command":{"data":{"groups":[{"buckets":rows}]}}}
+    with patch("agy_worker.subprocess.run") as probe:
+      probe.return_value.returncode = 0
+      probe.return_value.stdout = json.dumps(payload)
+      sample = {"data":agy_worker.subscription_usage({"command":"agy"})}
+      self.assertNotIn("-p", probe.call_args.args[0])
+    for model in ("gemini-4-carbon-high","gemini-4-neon-high","gemini-pro-orchestrator"):
+      with self.assertRaisesRegex(ValueError, "gemini-weekly reset=2026-12-13"):
+        agy_worker.check_subscription(sample, model, 0)
+    self.assertEqual(agy_worker.check_subscription(sample, "claude-opus", 5), 100)
+    sample["data"]["windows"]["gemini-weekly"]["remaining_percent"] = 50
+    self.assertEqual(agy_worker.check_subscription(sample, "gemini-4-carbon-high", 5), 50)
+    self.assertIsNone(agy_worker.check_subscription({}, "gemini-4-carbon-high", 5))
+
+  def test_role_auto_rejects_spent_gemini_group_before_dispatch(self):
+    import optimizer
+    model = "gemini-4-carbon-high"
+    catalog = {"models":[model], "efforts":["high"]}
+    sample = {"data":{"windows":{"gemini-weekly":{"remaining_percent":0}}}}
+    with patch("service.quota", return_value=sample), self.assertRaisesRegex(ValueError, "gemini-weekly"):
+      optimizer.role_pair({}, {"kind":"antigravity"}, catalog, "auto", "high", "standard", "antigravity")
+
   def test_native_cache_split_uses_only_unambiguous_counters(self) -> None:
     usage = {"input_tokens": 100, "output_tokens": 5, "cache_read_tokens": 60, "total_tokens": 105}
     def parse() -> dict:
@@ -342,6 +368,8 @@ class AgyWorkerTests(unittest.TestCase):
       self.assertIn("--output-format", item["argv"])
       self.assertIn("json", item["argv"])
       self.assertIn("--disable-slash-commands", item["argv"])
+      settings = item["argv"][item["argv"].index("--settings") + 1]
+      self.assertIs(json.loads(settings)["useG1Credits"], False)
 
     argv_ro = calls[0]["argv"]
     self.assertEqual(argv_ro[argv_ro.index("--mode") + 1], "plan")
@@ -400,7 +428,12 @@ class AgyWorkerTests(unittest.TestCase):
       outcome = worker.antigravity_worker(job_record, "PACKET PROMPT")
     mocked_run.assert_called_once()
     before_spawn = mocked_run.call_args.kwargs["before_spawn"]
-    with patch("capabilities.validate_grant", side_effect=ValueError("Execution grant changed")) as validate, \
+    exhausted = {"data":{"windows":{"gemini-weekly":{"remaining_percent":0}}}}
+    with patch("service.quota", return_value=exhausted), patch("agy_worker.subprocess.Popen") as spawn:
+      with self.assertRaisesRegex(ValueError, "subscription quota"):
+        before_spawn()
+      spawn.assert_not_called()
+    with patch("service.quota", return_value={}), patch("capabilities.validate_grant", side_effect=ValueError("Execution grant changed")) as validate, \
          patch("persistent_tasks.check_child_launch"), patch("dispatch_policy.check_job"), \
          patch("agy_worker.build_command", return_value=(["agy"], {}, None)), \
          patch("agy_worker.subprocess.Popen") as popen:

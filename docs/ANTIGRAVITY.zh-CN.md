@@ -9,6 +9,12 @@
 
 安装脚本使用全名 `antigravity`。命令行的 `--host agy` 指当前主会话，`ask agy` 指由 AGY 执行。只把 AGY 用作执行端时，在发起委派的宿主配置 Delegate 即可。先在相应宿主中运行 `delegate-agent advise "检查 README.md" --host agy --files README.md` 可预览 AGY 主会话的选型建议。
 
+## 只使用订阅额度
+
+Delegate 0.35.6 起，AGY 子任务使用会话级 `--settings '{"useG1Credits":false}'`，禁止订阅耗尽后回退到 AI credits。个人交互会话沿用自己的设置。使用 `agy usage` 查看当前 CLI 账号的额度和重置时间，`agy models` 只列模型。Gemini 的 Carbon、Neon、Hydrogen 和编排器共享 Gemini 窗口，Claude/GPT 另计。
+
+自动计划跳过达到保留线的模型组，显式指定的任务会返回受限窗口和重置时间。等待重置后再检查，避免同组内重复尝试。启动前重新读取原生额度。原生用量未知时仍强制关闭积分回退；需要支持该设置的 AGY CLI。[原生设置说明](https://antigravity.google/docs/settings/)
+
 ## 原生 CLI 与账号
 
 2026-12-01 核对。Google 额外条款第 6 条及 FAQ 明确允许其他 harness 通过受支持的原生接口调用未经修改的 Antigravity，包括 `agy -p`。Delegate 让原生 CLI 完成整个子任务并返回结果。凭证留在官方运行时。直接使用 Antigravity 凭证接原始推理端点、将其用作裸模型代理、多人池化或转售个人权益，仍在条款禁止范围内。企业账号另受管理员接受的条款约束。[Google 额外服务条款](https://antigravity.google/terms) · [Google FAQ](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-from-another-harness-or-share-accounts)

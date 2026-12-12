@@ -3,6 +3,10 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.6
+
+- AGY worker sessions explicitly disable AI credit overages. Check native subscription windows during automatic planning, admission and before inference.
+
 ## delegate 0.35.5
 
 - Wake the local scheduler on durable registration and claim multiple eligible jobs per pass. Keep the periodic recovery scan and per-job admission limits.
