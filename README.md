@@ -1,6 +1,8 @@
-# Delegate — Claude Code, Codex and DeepSeek Harness
+# Delegate — Claude Code, Codex, Antigravity (AGY) and DeepSeek Harness
 
-A shared delegation engine for Claude Code, Codex and DeepSeek Harness, with
+[中文说明](README.zh-CN.md) · [中文安装指南](docs/INSTALL.zh-CN.md) · [AGY 双向使用示例](docs/ANTIGRAVITY.zh-CN.md)
+
+A shared delegation engine for Claude Code, Codex, Antigravity (AGY) and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
 Version 0.35.4. Activation is configurable; new installations default off.
 
@@ -16,7 +18,7 @@ For bounded read-only reviews, Delegate can select the provider and effort, retu
 
 Choose one `request_id` for each submission and keep it if the response is lost. For example, `delegate-agent ask auto "Review the migration plan" --operation read --work-item migration --request-id migration-review-1`. Follow the receipt’s `next_call` to inspect or collect the worker. [Dispatch and retry examples](docs/ORCHESTRATION.zh-CN.md#派单与重试)
 
-Antigravity can run as a Delegate subagent through the official `agy -p` interface. See [AGY setup and trial routing](docs/ANTIGRAVITY.zh-CN.md).
+Antigravity (AGY) can dispatch work as an MCP parent or execute a subtask through the native `agy -p` interface. See [AGY setup and trial routing](docs/ANTIGRAVITY.zh-CN.md).
 
 Use `delegate-agent ask auto` or `delegate_run(agent="auto", model="auto", effort="auto", ...)` to compare permitted backends before dispatch. For an independent review, set `workflow="gate-review"`. After collecting the report, record its acceptance and the subject outcome separately. See [daily workflow and checkpoints](docs/ORCHESTRATION.zh-CN.md) and [review verification](docs/REVIEWS.md).
 
@@ -114,8 +116,15 @@ the model-attempt limit or trigger escalation. An existing session can use the c
 [中文完整安装手册](docs/INSTALL.zh-CN.md) · [Supported surfaces and limitations](docs/CAPABILITIES.md) · [Release notes](docs/CHANGELOG.md)
 
 Choose one parent host. Authenticate and verify at least one worker backend first.
-Codex/DSH users clone this repository and run `python3 scripts/install-hosts.py codex`
-or `dsh --dsh-profile web` after initializing that profile. The full guide explains
+For Codex, Antigravity or DSH, clone the repository and choose one installer command. Initialize the DSH profile before selecting it.
+
+```sh
+python3 scripts/install-hosts.py codex
+python3 scripts/install-hosts.py antigravity
+python3 scripts/install-hosts.py dsh --dsh-profile web
+```
+
+In the CLI, `--host agy` identifies the parent. `ask agy` selects the worker. The full guide explains
 account setup, activation, first-task verification, optional am and safe upgrades.
 
 ## Install
@@ -163,15 +172,14 @@ jobs, twenty attempts per session and a 900-second job timeout.
 ## Execution and history
 
 Codex workers use ChatGPT authentication and its quota; API-key fallback is disabled.
-Claude-native workers consume Claude quota; API providers use their configured
+AGY workers use the signed-in Antigravity account. Claude-native workers consume Claude quota; API providers use their configured
 credentials. Parent coordination still consumes parent capacity.
 
 Write roles use isolated worktrees retained for review. The source must be clean unless
 explicit `source_inputs` selects draft files to snapshot; the source itself stays untouched.
 Nothing automatically merges or publishes changes. Local worktree commits can be explicitly authorized per attempt. Claude/API workers default to restricted file tools under `workspace-write` (parent-owned tests needed) or can be granted `permissions="workspace-shell"` (`Bash` + `bypassPermissions`).
 
-Completed Codex and Claude/API conversations are archived recoverably. Explicit
-resume restores the exact conversation and completion archives it again. Job results
+Delegate archives verified Codex, AGY and Claude/API worker conversations after execution. Native resume requires a verified conversation. Scheduled AGY continuations use checkpoints. Job results
 and worktrees remain available. Completion hooks use asyncRewake where supported,
 and Stop guards request missing results. Hook notices are bounded: awaited results of
 the open task retry with backoff (about an hour, then replay on session start); detached
@@ -344,11 +352,10 @@ fixes, numerical/concurrency reviews, long jobs, batch work and matched evaluati
 It references the 2026-11-09 claude.dev article plus official model/effort/subagent
 docs. It does not change your main model, enable usage credits or widen allowlists.
 
-## Codex and DeepSeek Harness parent hosts (0.12.0)
+## Codex, Antigravity and DeepSeek Harness parent hosts
 
-Run `python3 scripts/install-hosts.py codex|dsh|all` for a first-time local install.
-The installer adds a Codex stdio MCP entry, host-specific skills and/or a DSH MCP row
-in the selected existing web profile (`--dsh-profile NAME`). It backs up existing
+Run `python3 scripts/install-hosts.py codex|antigravity|dsh|all` for a first-time local install.
+For AGY, the installer adds the Delegate stdio server to `~/.gemini/config/mcp_config.json` and links the skill under `~/.gemini/config/skills/delegate`. For Codex or DSH it configures the selected host and its skills. Choose an existing DSH profile with `--dsh-profile NAME`. It backs up existing
 configuration, checks Codex non-delegate settings are unchanged and never stores keys.
 Existing entries with the same names are refused for manual inspection. It creates
 `~/.local/bin/delegate-agent` pointing to this checkout, so keep the checkout available.
@@ -357,14 +364,14 @@ MCP entry explicitly references native Codex/Claude configuration homes so isola
 Harness launches do not accidentally search an empty HOME. No sandbox is disabled.
 Other isolated profiles need the same MCP row/explicit homes in their own overlay.
 
-Restart Codex or reload/restart the DSH profile, then open a new conversation. Say
+Restart Codex, reload Antigravity or restart the DSH profile, then open a new conversation. Say
 “use delegate to assign a bounded task to another model”. The host calls delegate_host
 once, retains its returned logical session_id, then uses the existing delegate tools.
 Supply the actual native session ID if available; otherwise retain the generated ID.
 Using the same ID on reconnection recovers ownership. IDs separate logical host/task
 namespaces, not security against another process using the same OS account.
 
-Codex can delegate to configured Claude/DeepSeek/Codex roles; DSH can delegate to
+Antigravity can delegate to Codex, Claude and DeepSeek. Codex can delegate to configured Claude/DeepSeek/Codex roles; DSH can delegate to
 configured Codex/Claude/API roles. All model/effort allowlists, reserves, manual-only
 accounts and explicit commit requirements remain enforced. `preserve-parent` excludes
 the declared parent provider when conserving its capacity. Unknown DSH account mapping
@@ -377,7 +384,7 @@ mark their environment and disable the delegate MCP entry only when that table e
 Claude/API workers retain strict MCP restrictions. Other user MCP servers are unchanged.
 
 These hosts have no Claude Stop/asyncRewake hooks. Collect results with delegate_job;
-for code-only background waiting use `delegate-agent wait codex` or `wait dsh` and JSON
+for code-only background waiting use `delegate-agent wait codex`, `delegate-agent wait antigravity` or `delegate-agent wait dsh` and JSON
 stdin `{ "session_id": "...", "job_id": "...", "background": true }` through a host background-command
 facility. The waiter returns a completion notice, not a collected report. A host-native completion notification is only available if that host supports
 it. Closed or unsupported idle hosts are not promised an automatic wake. Results,

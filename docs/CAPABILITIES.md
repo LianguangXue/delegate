@@ -38,16 +38,17 @@ explicit read/write operations and bounded selected draft snapshots for builders
 See [dispatch and draft inputs](DRAFTS.md); source changes are never implicitly copied
 back, and snapshots do not change commit/provider authorization.
 
-| Capability | Claude Code parent | Codex parent | DSH parent |
-| --- | --- | --- | --- |
-| Configured Claude/Codex/Anthropic-compatible workers | Yes | Yes | Yes |
-| Model/effort, role, account and quota gates | Yes | Yes | Yes |
-| Parent identity | Claude session ID | delegate_host logical ID | delegate_host logical ID |
-| Task/result/review, am handoff, archive/resume | Yes | Yes | Yes |
-| Scoped local commit on explicit builder authorization | Yes | Yes | Yes |
-| Optional unbounded total runtime and runtime inspection | Yes | Yes | Yes |
-| Claude Stop/asyncRewake completion hooks | Yes, host dependent | No | No |
-| Native parent token accounting in delegate | Transcript-based, partial inputs remain unknown | Unavailable | Unavailable |
+| Capability | Claude Code parent | Codex parent | DSH parent | AGY parent |
+| --- | --- | --- | --- | --- |
+| Configured Claude/Codex/Anthropic-compatible workers | Yes | Yes | Yes | Yes |
+| Antigravity via native `agy -p` | Yes | Yes | Yes | Explicit selection |
+| Model/effort, role, account and quota gates | Yes | Yes | Yes | Yes |
+| Parent identity | Claude session ID | delegate_host logical ID | delegate_host logical ID | delegate_host logical ID |
+| Task/result/review, am handoff, archive/resume | Yes | Yes | Yes | Yes |
+| Scoped local commit on explicit builder authorization | Yes | Yes | Yes | Yes |
+| Optional unbounded total runtime and runtime inspection | Yes | Yes | Yes | Yes |
+| Claude Stop/asyncRewake completion hooks | Yes, host dependent | No | No | No |
+| Native parent token accounting in delegate | Transcript-based, partial inputs remain unknown | Unavailable | Unavailable | Unavailable |
 
 Verified local paths include Claude -> company DeepSeek, Codex -> company DeepSeek,
 and DSH -> Codex. They establish bounded smoke workflows, not every model/effort,

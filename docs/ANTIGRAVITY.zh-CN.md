@@ -1,4 +1,15 @@
-# Antigravity 子代理配置
+# Antigravity（AGY）主会话与子任务
+
+[中文首页](../README.zh-CN.md) · [完整安装手册](INSTALL.zh-CN.md)
+
+| 你的目标 | 准备工作 | 命令示例 |
+| --- | --- | --- |
+| 在 AGY 中委派给 Codex | 克隆 Delegate，在仓库里执行 `python3 scripts/install-hosts.py antigravity`，重新加载 AGY 的 MCP 配置 | `delegate-agent ask codex-review "检查 README.md" --host agy --request-id agy-review-1 --files README.md` |
+| 在 Codex 中委派给 AGY | 在 Codex 安装 Delegate，登录 AGY 并运行 `agy models` | `delegate-agent ask agy "检查 README.md" --host codex --request-id codex-review-1 --files README.md` |
+
+安装脚本使用全名 `antigravity`。命令行的 `--host agy` 指当前主会话，`ask agy` 指由 AGY 执行。只把 AGY 用作执行端时，在发起委派的宿主配置 Delegate 即可。先在相应宿主中运行 `delegate-agent advise "检查 README.md" --host agy --files README.md` 可预览 AGY 主会话的选型建议。
+
+## 原生 CLI 与账号
 
 2026-12-01 核对。Google 额外条款第 6 条及 FAQ 明确允许其他 harness 通过受支持的原生接口调用未经修改的 Antigravity，包括 `agy -p`。Delegate 让原生 CLI 完成整个子任务并返回结果。凭证留在官方运行时。直接使用 Antigravity 凭证接原始推理端点、将其用作裸模型代理、多人池化或转售个人权益，仍在条款禁止范围内。企业账号另受管理员接受的条款约束。[Google 额外服务条款](https://antigravity.google/terms) · [Google FAQ](https://antigravity.google/docs/faq/#can-i-use-antigravity-cli-headless-mode-from-another-harness-or-share-accounts)
 
@@ -22,8 +33,8 @@
 只有这两个工作流且工作区为只读时，该角色才参加自动计划。Antigravity 宿主的自动计划会用其他后端提供互补视角。缺少原生可用模型目录时，规划和启动会跳过该账户。配额百分比未知时按未知处理。确认后回执的 `selection` 会解释实际选择。
 
 ```sh
-delegate-agent ask auto "复核这段提示文案是否容易理解" --workflow copy-ux --operation read --files docs/subject.md
-delegate-agent ask agy "就下面的已知事实提出独立方案" --blind --model gemini-4-neon-high --effort high
+delegate-agent ask auto "复核这段提示文案是否容易理解" --workflow copy-ux --operation read --request-id copy-review-1 --files docs/subject.md
+delegate-agent ask agy "就下面的已知事实提出独立方案" --blind --request-id plan-review-1 --model gemini-4-neon-high --effort high
 ```
 
 写任务可显式选择 `agy-builder`，从 Hydrogen Medium、隔离 worktree 和最小写入范围开始。仓库测试、回放、合并前风险复核继续按任务能力选 Codex 或原配置中的后端。有价值的评审发现应记录为报告 `accepted`，再单独写 `subject_verdict`。
