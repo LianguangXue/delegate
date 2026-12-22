@@ -64,6 +64,42 @@ class RoutingPolicyTests(unittest.TestCase):
                     "-c", "commit.gpgsign=false", "commit", "--allow-empty", "-qm", "fixture"], check=True)
     return repo
 
+  def test_advice_rejects_stale_role_catalog(self):
+    import advisory
+    st.write("catalog-codex.json", {"models":[{"model":"gpt-6.2-sol"},{"model":"gpt-6.3-sol"}]})
+    cfg = {"model_policy":{"latest_only":True}}
+    def choose(role):
+      return advisory._pick_model(("gpt-6.2-sol",), "sol", "codex", role, {"kind":"codex"}, cfg, "gpt-6.2-sol")
+    self.assertEqual(choose({}), "gpt-6.3-sol")
+    self.assertEqual(choose({"models":["gpt-6.2-sol"]}), "auto")
+
+  def test_current_models_only_and_explicit_pins(self):
+    self.assertEqual(policy.automatic_models(["gpt-6.1-sol", "other-legacy", "deepseek-flash"], "anthropic"),
+                     {"deepseek-flash"})
+    self.cfg["model_policy"] = {"latest_only": True}
+    st.write("config.json", self.cfg)
+    def choose(kind, models, model="auto", effort="auto"):
+      cat = {"models":models, "efforts":["medium","high"]}
+      if kind == "codex":
+        cat["models"] = [{"model":m, "supportedReasoningEfforts":[{"reasoningEffort":"medium"}]} for m in models]
+      if kind == "antigravity":
+        cat["model_details"] = [{"id":m, "effort":{"supported_levels":[m.split("-")[-1]]}} for m in models]
+      return opt.role_pair({}, {"kind":kind}, cat, model, effort, "standard", kind)
+    for family in ("sonnet", "opus"):
+      old, current = "claude-"+family+"-5-5", "claude-"+family+"-5-6"
+      self.assertEqual(choose("claude", [family,old,current])[0], current)
+      self.assertEqual(choose("claude", [old,current], old)[0], old)
+      with self.assertRaises(ValueError):
+        choose("claude", [old])
+    self.assertEqual(choose("codex", ["gpt-6.2-sol","gpt-6.3-sol"])[0], "gpt-6.3-sol")
+    with self.assertRaises(ValueError):
+      choose("codex", ["gpt-6.1-sol"])
+    agy = ["gemini-4-carbon-medium","gemini-4-neon-medium","gemini-4-neon-high"]
+    self.assertEqual(choose("antigravity", agy), ("gemini-4-neon-medium","medium"))
+    self.assertEqual(choose("antigravity", agy, effort="high")[0], "gemini-4-neon-high")
+    self.assertEqual(choose("antigravity", agy, agy[0])[0], agy[0])
+    self.assertEqual(choose("anthropic", ["deepseek-v4-pro","deepseek-flash"])[0], "deepseek-flash")
+
   def test_mixed_subtasks_choose_fast_daily_hard_without_relabeling_parent(self) -> None:
     fast = opt.plan("s", "run-known-check", operation="write", task_profile={**FAST, "validation": "tests"})
     daily = opt.plan("s", "implementation", operation="write", task_profile=DAILY)

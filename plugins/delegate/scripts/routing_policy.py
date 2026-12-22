@@ -1,5 +1,6 @@
 """Reasoned per-subtask signals and explicit model-family preferences, without classifier inference."""
 from typing import Any
+import re
 
 LEVELS = {"trivial": 0, "simple": 1, "standard": 2, "complex": 3}
 KINDS = {"lookup", "documentation", "mechanical", "implementation", "review", "debugging", "architecture", "research"}
@@ -63,7 +64,7 @@ def family(model: str) -> str:
   if "deepseek" in name:
     return "deepseek-flash" if "flash" in name else "deepseek-pro" if "pro" in name else "other"
   if "gemini" in name:
-    if "flash" in name or "hydrogen" in name:
+    if "flash" in name or "hydrogen" in name or "helium" in name:
       return "gemini-flash"
     if "neon" in name or "orchestrator" in name:
       return "gemini-neon"
@@ -72,6 +73,34 @@ def family(model: str) -> str:
     if known in name:
       return known
   return "other"
+
+
+CLAUDE_CURRENT = {"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-6", "haiku": "claude-haiku-5-5"}
+CODEX_FLOORS = {"astra": (6, 3), "sol": (6, 2), "terra": (6, 1), "luna": (6, 0)}
+
+
+def automatic_models(names: list[str], kind: str) -> set[str]:
+  """Keep the latest known generation per family before allowlists, cooldowns or quota scoring."""
+  if kind == "antigravity":
+    return {name for name in names if re.fullmatch(r"gemini-4-neon-(low|medium|high|xhigh)", name)}
+  versions = {}
+  floors = dict(CODEX_FLOORS)
+  for name in names:
+    codex = re.fullmatch(r"gpt-(\d+)(?:\.(\d+))?-(astra|sol|terra|luna)", name)
+    claude = re.fullmatch(r"claude-(sonnet|opus|haiku)-(\d+)(?:-(\d+))?", name)
+    if codex:
+      key, version = codex[3], (int(codex[1]), int(codex[2] or 0))
+    elif claude:
+      key, version = claude[1], (int(claude[2]), int(claude[3] or 0))
+      floors.setdefault(key, tuple(map(int, CLAUDE_CURRENT[key].split("-")[-2:])))
+    else:
+      continue
+    versions[name] = (key, version)
+    floors[key] = max(floors[key], version)
+  selected = {name for name, (key, version) in versions.items() if version == floors[key]}
+  if kind == "anthropic" and "deepseek-flash" in names:
+    selected.add("deepseek-flash")
+  return selected
 
 
 def preference(model: str, complexity: str) -> int:

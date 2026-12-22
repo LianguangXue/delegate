@@ -53,6 +53,16 @@ def _catalog_rows(provider: dict[str, Any], catalog: dict[str, Any]) -> list[dic
   ]
 
 
+def automatic_rows(rows: list[dict], provider: dict, cfg: dict) -> list[dict]:
+  """Filter only automatic choices. Explicit IDs still pass the normal dispatch policy."""
+  if not cfg.get("model_policy", {}).get("latest_only"):
+    return rows
+  visible = [row for row in rows if not row.get("hidden")]
+  names = [row.get("model") or row.get("id") or "" for row in visible]
+  current = policy.automatic_models(names, provider["kind"])
+  return [row for row, name in zip(visible, names) if name in current and not _generation_rank(row)]
+
+
 def _row_efforts(row: dict[str, Any], provider: dict[str, Any], catalog: dict[str, Any]) -> list[str]:
   """Extract supported reasoning effort levels for one catalog model entry."""
   if provider["kind"] == "codex":
@@ -81,6 +91,8 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
                EFFORTS[min(max(EFFORTS.index(desired[1]), prior_effort + report_rejected),
                            len(EFFORTS) - 1)])
   rows = _catalog_rows(provider, catalog)
+  if model == "auto":
+    rows = automatic_rows(rows, provider, st.config())
   lane = {0: "simple", 1: "standard", 2: "complex"}[desired[0]]
   default_name = (role or {}).get("default_model") or (provider or {}).get("default_model")
   options = []
@@ -116,6 +128,8 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
     gen = _generation_rank(row) if model == "auto" else 0
     pref = policy.preference(name, lane) if model == "auto" else 0
     default_rank = 0 if (model == "auto" and default_name and name == default_name) else 1
+    if provider["kind"] == "antigravity" and st.config().get("model_policy", {}).get("latest_only"):
+      default_rank = 1  # Select the Neon variant by requested effort.
     for candidate in levels:
       if candidate not in EFFORTS or (role.get("efforts") is not None and candidate not in role["efforts"]):
         continue
@@ -891,6 +905,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         errors[provider_name] = "Provider reports insufficient balance"
         continue
       rows = _catalog_rows(provider, catalog)
+      if requested_model == "auto":
+        rows = automatic_rows(rows, provider, cfg)
       default_name = (role or {}).get("default_model") or (provider or {}).get("default_model")
       options = []
       agy_remaining = {}
@@ -946,6 +962,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
       if not options:
         errors.setdefault("agent:" + name, "No model/effort meets the request, capability floor and configured policies")
         continue
+      if provider["kind"] == "antigravity" and requested_model == "auto" and cfg.get("model_policy", {}).get("latest_only"):
+        options = [min(options, key=lambda o: abs(EFFORTS.index(o[2]) - EFFORTS.index(desired_effort)))]
       for _, model, effort, model_tier, generation_rank in options:
         observed = observations(task, name, model, effort, history)
         quality_samples = observed.get("quality_known_attempts", observed.get("attempts", 0))

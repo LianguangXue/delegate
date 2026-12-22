@@ -418,7 +418,26 @@ def _pick_model(
 ) -> str:
   """Select the highest-priority permitted model from known catalog or safe fallback."""
   patterns = _denied_patterns(role, provider, cfg)
-  known = [m for m in _known_models(provider_name, role, provider) if _allowed(m, patterns)]
+  available = _known_models(provider_name, role, provider)
+  known = [m for m in available if _allowed(m, patterns)]
+  if cfg.get("model_policy", {}).get("latest_only"):
+    preferred = tuple(routing_policy.CLAUDE_CURRENT.get(m, m) for m in preferred)
+    pool = available or list(preferred)
+    kind = provider.get("kind", provider_name)
+    if kind == "codex":
+      cached = st.read("catalog-" + st.key(provider_name) + ".json") or {}
+      rows = [row for row in cached.get("models", []) if isinstance(row, dict) and not row.get("hidden")]
+      if rows:
+        pool = [row.get("model") or row.get("id") for row in rows
+                if not any(mark in str(row.get("description", "")).lower() for mark in ("legacy", "previous generation"))]
+    current = routing_policy.automatic_models([m for m in pool if m], kind)
+    eligible = [m for m in pool if m in current and _allowed(m, patterns)
+                and (role.get("models") is None or m in role["models"])
+                and (not provider.get("models") or m in provider["models"])]
+    for candidate in preferred:
+      if candidate in eligible:
+        return candidate
+    return next((m for m in eligible if routing_policy.family(m) == routing_policy.family(preferred[0])), "auto")
   if known:
     for cand in preferred:
       if cand in known:
@@ -686,8 +705,8 @@ def recommend(
       role = agents.get("agy-advisor", {})
       prov = providers.get(role.get("provider", "antigravity"), {})
       model = _pick_model(
-        ("gemini-4-carbon-medium", "gemini-4-hydrogen-medium", "gemini-4-neon-medium"),
-        "carbon", "antigravity", role, prov, cfg, "gemini-4-carbon-medium",
+        ("gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-carbon-medium"),
+        "neon", "antigravity", role, prov, cfg, "gemini-4-neon-medium",
       )
       return _pack(
         "delegate", "copy-ux", "agy-advisor", model, pinned_effort(model) or "medium", sensitive_scope=sensitive,
@@ -753,7 +772,7 @@ def recommend(
   if effective_wf == "bulk-cheap":
     needs_write = bool(output_files) or bool(profile and profile["kind"] in {"mechanical", "implementation"})
     ds_choice = _pick_deepseek_agent(needs_write, agents, providers)
-    if ds_choice is not None:
+    if ds_choice is not None and (not cfg.get("model_policy", {}).get("latest_only") or ds_choice[1] == "deepseek-flash"):
       return _pack(
         "delegate", "bulk-cheap", ds_choice[0], ds_choice[1], "low", sensitive_scope=sensitive,
         reason="Offload bounded mechanical/docs/exploration work to DeepSeek Flash.",

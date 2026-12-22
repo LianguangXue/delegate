@@ -9,14 +9,16 @@ import attempts as at
 
 def validate(value: dict[str, Any]) -> None:
   """Validate opt-in policy without silently changing existing account permissions."""
-  if not isinstance(value, dict) or set(value) - {'mode', 'deny_models', 'quality_escalation'}:
-    raise ValueError('model_policy accepts mode, deny_models, quality_escalation')
+  if not isinstance(value, dict) or set(value) - {'mode', 'deny_models', 'quality_escalation', 'latest_only'}:
+    raise ValueError('model_policy accepts mode, deny_models, quality_escalation, latest_only')
   if value.get('mode', 'capability-first') not in {'capability-first', 'sol-first'}:
     raise ValueError('model_policy.mode must be capability-first or sol-first')
   patterns = value.get('deny_models', [])
   if not isinstance(patterns, list) or len(patterns) > 64 or any(
       not isinstance(p, str) or not p.strip() or len(p) > 160 for p in patterns):
     raise ValueError('deny_models must contain at most64 nonempty model IDs/globs of at most160 characters')
+  if type(value.get("latest_only", False)) is not bool:
+    raise ValueError("latest_only must be boolean")
   if type(value.get('quality_escalation', True)) is not bool:
     raise ValueError('quality_escalation must be boolean')
 

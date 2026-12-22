@@ -120,3 +120,7 @@ file-only 角色时仍会提前解释能力不符，不悄悄切账号。它不�
 
 旧 MCP 会保留旧 schema／调用指引。重载或新会话后使用新版；也可通过当前
 `delegate-agent call` 和原 session_id 调用。不要为应用升级中断正在运行的任务。
+
+## 当前代模型优先
+
+开启 `model_policy.latest_only=true` 后，自动规划和角色内自动选型都按系列过滤旧版本。Claude 选用 `claude-sonnet-5-6`、`claude-opus-5-6` 和 `claude-haiku-5-5`，已有账号和角色白名单需包含相应完整 ID。Codex 最低版本为 Astra 6.3、Sol 6.2、Terra 6.1、Luna 6，同系列有更新时优先最新一代。AGY 自动选择 Neon，日常用 medium，复杂复核用 high。DeepSeek 使用 `deepseek-flash`。旧型号或其他 AGY 系列可在账号、角色、额度和权限允许时显式指定。没有合格候选时重新规划。

@@ -3,6 +3,10 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.8
+
+- Add Claude Opus and Sonnet 5.6 IDs and prefer AGY Neon. The optional `model_policy.latest_only` filter keeps legacy routes out of automatic planning and role selection while honoring explicit pins.
+
 ## delegate 0.35.7
 
 - Bind AGY discovery, subscription checks, execution and history to the verified Cursor extension profile or a fixed Switch Bridge alias. Reject queued launches after an identity change.

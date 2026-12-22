@@ -484,6 +484,9 @@ def _resolve_model_effort(
       effort = advisory_rec["effort"]
   if provider.get("kind") == "antigravity":
     import agy_worker
+    if not explicit_model or explicit_model == "auto":
+      if cfg.get("model_policy", {}).get("latest_only"):
+        return "auto", effort or "auto"
     cat = agy_worker.catalog(provider)
     if not model or model == "auto":
       model = str(role.get("default_model") or cat.get("default_model") or agy_worker.DEFAULT_MODELS[0])

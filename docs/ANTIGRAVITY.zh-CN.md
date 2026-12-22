@@ -44,9 +44,9 @@ Delegate 0.35.6 起，AGY 子任务使用会话级 `--settings '{"useG1Credits":
   "enabled": true,
   "automatic": true,
   "automatic_workflows": ["copy-ux", "dual-plan"],
-  "models": ["gemini-4-hydrogen-medium", "gemini-4-carbon-medium", "gemini-4-neon-high"],
+  "models": ["gemini-4-neon-medium", "gemini-4-neon-high", "gemini-4-carbon-medium"],
   "efforts": ["medium", "high"],
-  "default_model": "gemini-4-carbon-medium"
+  "default_model": "gemini-4-neon-medium"
 }
 ```
 
