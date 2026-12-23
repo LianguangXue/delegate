@@ -206,6 +206,19 @@ def catalog(provider_name: str = "codex", refresh: bool = False, agent_name: str
     provider_name = cfg["agents"][agent_name]["provider"]
   value = _catalog(provider_name, refresh)
   agents = [{"name": name, **role} for name, role in cfg["agents"].items()]
+  if cfg["providers"][provider_name]["kind"] == "claude":
+    role = cfg["agents"].get(agent_name, {})
+    allowed = role.get("efforts", value["efforts"])
+    value["model_details"] = [
+      {"id": model, "effort": {"supported_levels": [level for level in value["efforts"] if level in allowed
+         and (model in policy.CLAUDE_CURRENT or model in policy.CLAUDE_CURRENT.values()
+              or level in {"low", "medium", "high"})]}}
+      for model in value["models"] if model in role.get("models", value["models"])
+    ]
+    value["automatic_effort_ceiling"] = policy.MAX_AUTO_EFFORT
+    if agent_name:
+      value["models"] = [row["id"] for row in value["model_details"]]
+      value["efforts"] = [e for e in value["efforts"] if e in allowed]
   return {**value, "agents": agents, "selected_provider_agents": [r for r in agents if r["provider"] == provider_name],
           "catalog_scope": "models/efforts belong to the selected provider; agents lists all configured roles",
           "configured_providers": [{"name": name, "enabled": p["enabled"],
@@ -630,7 +643,7 @@ def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
   """Require an explicit, supported model-effort pair for every task."""
   for field, selected in (("models", model), ("efforts", effort)):
     if field in agent and selected not in agent[field]:
-      raise ValueError("Choice is outside this agent's " + field + " allowlist")
+      raise ValueError("Choice is outside this agent's " + field + " allowlist; allowed: " + ", ".join(agent[field]))
   data = catalog(provider_name)
   if provider["kind"] == "antigravity" and data.get("launch_available") is False:
     raise ValueError("No eligible models confirmed by agy models; check the native CLI and refresh the catalog")
@@ -642,7 +655,8 @@ def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
     if effort not in allowed:
       raise ValueError("Unsupported effort; available: " + ", ".join(allowed))
   elif model not in data["models"] or effort not in data["efforts"]:
-    raise ValueError("Model/effort is outside provider allowlist")
+    raise ValueError("Model/effort is outside provider allowlist; inspect delegate_catalog for " + provider_name
+                     + ". Configured efforts: " + ", ".join(data["efforts"]))
   elif data.get("model_details"):
     row = next(
       (r for r in data["model_details"] if (r.get("id") or r.get("model")) == model),
@@ -654,7 +668,7 @@ def choose(agent: dict[str, Any], provider: dict[str, Any], provider_name: str,
         if isinstance(row.get("effort"), dict)
         else row.get("supported_efforts") or row.get("efforts")
       )
-      if levels and effort not in levels:
+      if levels is not None and effort not in levels:
         raise ValueError("Provider model does not support this effort: " + ", ".join(levels))
   return data.get("agy_account_id")
 
@@ -666,7 +680,7 @@ def summary(value: dict[str, Any], result: bool = False) -> dict[str, Any]:
     "task_id", "work_item", "review_round_number", "review_of", "plan_id", "route_origin", "complexity", "category", "permissions", "writable_roots",
     "workflow", "blind_context", "review_gate", "estimated_lines", "blind_context_warning",
     "created_at", "finished_at", "cwd", "source_cwd", "thread_id", "turn_id", "error", "result",
-    "report_source", "trace_message_count", "trace_storage_failed", "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
+    "effort_observation", "report_source", "trace_message_count", "trace_storage_failed", "usage", "usage_delta", "agy_usage", "model_usage", "acceptance", "review", "subject_verdict", "subject_evidence", "review_evidence", "messages",
     "last_event", "resume_job", "cancel_requested", "codex_session", "cli_session", "agy_session", "account_alias", "allow_commit",
     "git_commit", "runtime_image", "timeout_warning", "auto_extend", "auto_extension", "runtime_stop_detail", "workspace_setup", "recovery",
     "await_completion", "delivery_check", "execution_environment", "selection", "source_inputs",
@@ -1600,9 +1614,11 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
   selection = selection_plan.get("route_comparison") or None
   if model == "auto" or effort == "auto":
     requested = {"model": model, "effort": effort}
+    recommended = (policy.claude_effort(assessment) if provider["kind"] == "claude"
+                   else assessment.get("recommended_effort", ""))
     model, effort = optimizer.role_pair(role, provider, catalog(provider_name), model, effort,
                                         complexity, provider_name, last_attempt, escalate=escalate,
-                                        recommended_effort=assessment.get("recommended_effort", ""), agent_name=agent,
+                                        recommended_effort=recommended, agent_name=agent,
                                         parent_task={"category": _job_category(category, selection_plan, previous, selection_task, task_profile, workflow),
                                           "complexity": complexity,
                                           "parent_host": selection_state.get("host_kind", "claude")})

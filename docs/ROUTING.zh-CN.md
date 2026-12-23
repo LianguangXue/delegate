@@ -124,3 +124,11 @@ file-only 角色时仍会提前解释能力不符，不悄悄切账号。它不�
 ## 当前代模型优先
 
 开启 `model_policy.latest_only=true` 后，自动规划和角色内自动选型都按系列过滤旧版本。Claude 选用 `claude-sonnet-5-6`、`claude-opus-5-6` 和 `claude-haiku-5-5`，已有账号和角色白名单需包含相应完整 ID。Codex 最低版本为 Astra 6.3、Sol 6.2、Terra 6.1、Luna 6，同系列有更新时优先最新一代。AGY 自动选择 Neon，日常用 medium，复杂复核用 high。DeepSeek 使用 `deepseek-flash`。旧型号或其他 AGY 系列可在账号、角色、额度和权限允许时显式指定。没有合格候选时重新规划。
+
+## Claude 的推理档位
+
+用 `delegate_catalog(agent_name="claude-reviewer")` 查看当前角色的 `model_details[].effort.supported_levels`。Opus 5.6、Sonnet 5.6、Haiku 5.5 的原生五档为 `low`、`medium`、`high`、`xhigh`、`max`。已有安装需同时核对提供方与角色的 `efforts` 白名单。独立账号和组织限制仍适用。
+
+- 指定模型和档位可用 `delegate-agent ask claude-review "复核改动" --model claude-opus-5-6 --effort xhigh --request-id review-1`。也可以只指定 `--effort`。
+- 自动选择时，简单任务通常用 low，日常任务用 medium，跨模块复核或复杂任务用 high。高风险、高不确定性且需要深度推理的复杂任务可用 xhigh。报告未通过验收后，下一次委派可以升级推理档位。max 仅供明确指定。
+- 任务详情的 `effort_observation` 记录请求档位、传给 CLI 的参数和后端回报的档位。未返回档位时显示 unknown。mismatch 表示回报与请求不一致。

@@ -426,6 +426,15 @@ def assess(
   }
 
 
+def claude_effort(assessment: dict[str, Any]) -> str:
+  """Reserve extra-high automatic reasoning for compound risk or sensitive reviews."""
+  profile = assessment.get("profile") or {}
+  if (assessment.get("complexity") == "complex" and profile.get("risk") == "high"
+      and profile.get("uncertainty") == "high" and profile.get("reasoning") == "high"):
+    return "xhigh"
+  return assessment.get("recommended_effort", "")
+
+
 def input_schema() -> dict[str, Any]:
   """Expose assessment fields at the tool boundary so Claude can reason once in its current turn."""
   choices = {"kind": KINDS, "scope": SCOPES, "uncertainty": RATINGS, "risk": RATINGS, "validation": VALIDATIONS}

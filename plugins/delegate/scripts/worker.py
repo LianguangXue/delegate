@@ -707,6 +707,15 @@ def claude_worker(value: dict[str, Any], prompt: str) -> dict[str, Any]:
         "error": result.get("api_error"),
         "estimated_cost_usd": result.get("total_cost_usd"), "thread_id": thread_id,
       }
+      if value["provider"]["kind"] == "claude":
+        reported = result.get("effort")
+        if reported not in ("low", "medium", "high", "xhigh", "max"):
+          reported = None
+        outcome["effort_observation"] = {
+          "requested": value["effort"], "cli_flag": command[command.index("--effort") + 1],
+          "reported": reported,
+          "status": "unknown" if reported is None else "confirmed" if reported == value["effort"] else "mismatch",
+        }
       if failed and not at.positive_usage({"usage": result.get("usage")}):
         outcome["inference_state"] = "not_started"
         outcome["failure_kind"] = (

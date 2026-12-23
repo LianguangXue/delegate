@@ -86,6 +86,8 @@ def role_pair(role: dict[str, Any], provider: dict[str, Any], catalog: dict[str,
   if previous:
     prior_tier = tier(previous["model"])
     prior_effort = EFFORTS.index(previous["effort"]) if previous["effort"] in EFFORTS else 0
+    if provider["kind"] == "claude" and effort == "auto":
+      prior_effort = min(prior_effort, EFFORTS.index(policy.MAX_AUTO_EFFORT))
     report_rejected = at.report_needs_work(previous)
     desired = (max(desired[0], min(2, prior_tier + report_rejected)),
                EFFORTS[min(max(EFFORTS.index(desired[1]), prior_effort + report_rejected),
@@ -950,14 +952,20 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         )
         if model_tier < desired_tier:
           continue
-        if desired_tier == 2 or effective_review_gate:
+        auto_floor = requested_effort == "auto" or provider["kind"] != "claude"
+        if effective_review_gate or (desired_tier == 2 and auto_floor):
           levels = [e for e in levels if EFFORTS.index(e) >= EFFORTS.index("high")]
-        if previous_jobs and tier(model) <= tier(previous_jobs[-1]["model"]):
+        if auto_floor and previous_jobs and tier(model) <= tier(previous_jobs[-1]["model"]):
           previous_level = EFFORTS.index(previous_jobs[-1]["effort"]) if previous_jobs[-1]["effort"] in EFFORTS else 0
+          if provider["kind"] == "claude":
+            previous_level = min(previous_level, EFFORTS.index(policy.MAX_AUTO_EFFORT))
           levels = [e for e in levels if EFFORTS.index(e) >= previous_level]
         if not levels:
           continue
-        effort = min(levels, key=lambda e: abs(EFFORTS.index(e) - EFFORTS.index(desired_effort)))
+        target_effort = desired_effort
+        if provider["kind"] == "claude" and policy.claude_effort(assessment) == "xhigh":
+          target_effort = "xhigh"
+        effort = min(levels, key=lambda e: abs(EFFORTS.index(e) - EFFORTS.index(target_effort)))
         options.append((abs(model_tier - desired_tier), model, effort, model_tier, _generation_rank(row)))
       if not options:
         errors.setdefault("agent:" + name, "No model/effort meets the request, capability floor and configured policies")

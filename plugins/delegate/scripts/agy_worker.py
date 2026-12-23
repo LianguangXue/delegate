@@ -174,7 +174,7 @@ def check_subscription(sample: dict, model: str, reserve: float) -> float | None
 def pinned_effort(model: str) -> str | None:
   """Native Gemini variant IDs encode a fixed effort in their final component."""
   suffix = model.rsplit("-", 1)[-1]
-  return suffix if model.startswith("gemini-") and suffix in DEFAULT_EFFORTS else None
+  return suffix if model.startswith(("gemini-", "claude-", "gpt-")) and suffix in DEFAULT_EFFORTS else None
 
 
 def _model_efforts(model: str, levels: list[str]) -> list[str]:
@@ -249,7 +249,7 @@ def _cache_identity(provider: dict[str, Any], efforts: list[str]) -> tuple[str, 
   state_root = str(st.root())
   payload = json.dumps(
     {
-      "schema": 2,
+      "schema": 3,
       "account_id": provider.get("account_id"),
       "command": provider.get("command") or "agy",
       "models": provider.get("models") or [],

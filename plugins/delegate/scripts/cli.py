@@ -649,6 +649,9 @@ def _run_ask(args: argparse.Namespace) -> int:
   if job["status"] in ACTIVE - {"orphaned"}:
     completion.wait({"session_id": sid, "job_id": job_id, "background": False})
     job = reconcile(job_id)
+  observation = job.get("effort_observation") or {}
+  if observation.get("status") == "mismatch":
+    print(f"Claude effort mismatch: requested {observation['requested']}, reported {observation['reported']}", file=sys.stderr)
   if job["status"] != "completed":
     err = str(job.get("error") or ("Job ended with status=" + str(job["status"])))
     raise RuntimeError(f"[{res_agent} {res_model}/{res_effort} {job_id}] {job['status']}: {err}")
@@ -752,7 +755,7 @@ def parser() -> argparse.ArgumentParser:
   ask.add_argument("--session-id", default=None, help="Optional explicit delegate session ID")
   ask.add_argument("--cwd", default=None, help="Working directory (default: current directory)")
   ask.add_argument("--model", default=None, help="Explicit model override")
-  ask.add_argument("--effort", default=None, help="Explicit reasoning effort override")
+  ask.add_argument("--effort", default=None, help="auto or exact provider effort. Claude 5.6: low, medium, high, xhigh, max (manual only)")
   ask.add_argument("--progress-file", help="Cwd-relative computation progress output for a write job")
   ask.add_argument("--operation", choices=["read", "write"], help="Read-only analysis or isolated edits")
   ask.add_argument("--task-profile", type=json.loads, metavar="JSON", help="Structured task_profile used by delegate_run")

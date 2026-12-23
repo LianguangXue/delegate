@@ -21,7 +21,7 @@ DEFAULT_CONFIG = {
   "providers": {
     "codex": {"kind": "codex", "enabled": True, "command": "codex"},
     "claude": {"kind": "claude", "enabled": True, "command": "claude",
-               "models": ["haiku", "sonnet", "opus", "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"], "efforts": ["low", "medium", "high"]},
+               "models": ["haiku", "sonnet", "opus", "claude-haiku-5-5", "claude-sonnet-5-6", "claude-opus-5-6"], "efforts": ["low", "medium", "high", "xhigh", "max"]},
     "deepseek": {"kind": "anthropic", "enabled": False, "command": "claude",
                  "base_url": "https://api.deepseek.com/anthropic", "api_key_env": "DEEPSEEK_API_KEY",
                  "default_model": "deepseek-flash", "models": [], "efforts": ["low", "medium", "high"]},

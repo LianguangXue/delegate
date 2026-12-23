@@ -88,7 +88,7 @@ DESCRIPTIONS = {
     "Read/set session delegation mode (status/on/off/manual) or run gc dry-run inventory."
   ),
   "delegate_catalog": (
-    "List all configured agents and one provider's models/efforts "
+    "List agents and model effort levels "
     "(default codex; pass agent_name or provider_name) plus timeout bounds."
   ),
   "delegate_quota": "Read provider quota/balance and timestamp without inference.",
@@ -282,7 +282,8 @@ def tool_list() -> list[dict[str, Any]]:
       required = [k for k in required if k not in {"agent", "model", "effort", "rationale"}]
       for k in ("agent", "model", "effort"):
         properties[k]["default"] = "auto"
-      properties["agent"]["description"] = "Omit for bounded low-risk read-only text inspection or copy-ux; otherwise select auto or an exact role."
+      properties["effort"]["description"] = "auto or pin. Claude: low/medium/high/xhigh/max (max manual)."
+      properties["agent"]["description"] = "Omit for bounded low-risk text inspection or copy-ux; else use auto or a role."
       properties["work_item"]["description"] = "Omit for deterministic intent key, or pass stable ID for retries."
     if name == "delegate_task":
       properties["action"] = {

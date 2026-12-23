@@ -121,7 +121,7 @@ def trace_receipt(job: dict[str, Any]) -> dict[str, Any]:
 def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
   """Project a public status/admission to actionable fields. The cursor ignores heartbeat/timer noise."""
   keys = ("id", "job_id", "task_id", "logical_task_id", "attempt_id", "attempt_number", "wake_mode", "queue", "scheduler_phase", "retention_state", "session_id", "request_id", "dispatch_state", "work_item", "status", "agent",
-          "provider_name", "account_alias", "model", "effort", "workflow", "route_origin", "review", "subject_verdict",
+          "provider_name", "account_alias", "model", "effort", "effort_observation", "workflow", "route_origin", "review", "subject_verdict",
           "background", "completion_mode", "next_call", "review_followup", "job_runtime_version", "server_runtime_version")
   head = {k: value[k] for k in keys if value.get(k) is not None}
   for field in ("error", "recovery_advice", "permission_denials", "parent_deadline_warning", "auto_extension", "runtime_stop_detail"):
@@ -205,7 +205,7 @@ def deliver_brief(job: dict[str, Any], brief: str) -> dict[str, Any]:
   try:
     digest = fingerprint(job["result"])
     if len(job["result"]) <= 1850 and "## Details" not in job["result"]:
-      value = {k: job[k] for k in ("id", "session_id", "status", "review", "result") if k in job}
+      value = {k: job[k] for k in ("id", "session_id", "status", "review", "result", "effort_observation") if k in job}
       return page(job, value, 0, digest, DEFAULT_LIMIT)
     artifact_receipt = artifact(job["session_id"], job["id"], expected_sha=digest, managed=True)
   except (OSError, ValueError):
@@ -273,7 +273,7 @@ def receipt(job: dict[str, Any], unchanged: bool = False) -> dict[str, Any]:
     if lo > offset:
       break
     offset = max(offset, hi)
-  result = {k: job[k] for k in ("id", "session_id", "status", "agent", "provider_name", "model", "effort", "review",
+  result = {k: job[k] for k in ("id", "session_id", "status", "agent", "provider_name", "model", "effort", "effort_observation", "review",
     "work_item", "task_id", "review_of", "review_round_number", "subject_verdict", "route_origin", "report_source", "trace_message_count", "codex_session", "cli_session", "agy_session") if k in job}
   result.update(result_view="receipt", result_text_included=False, result_unchanged=unchanged,
     result_total_chars=len(text), result_sha256=digest, result_delivery_complete=complete,
@@ -329,6 +329,8 @@ def compact(value: dict[str, Any]) -> dict[str, Any]:
       result[key] = item
     else:
       shortened.append(key)
+  if isinstance(value.get("effort_observation"), dict) and len(serialize(value["effort_observation"])) <= 256:
+    result["effort_observation"] = value["effort_observation"]
   followup = value.get("next_call")
   if isinstance(followup, dict) and followup.get("name") == "delegate_job" and len(serialize(followup).encode()) <= 1024:
     result["next_call"] = followup
@@ -464,6 +466,7 @@ def export(session_id: str, job_id: str, destination: str, force: bool = False, 
     if temp and os.path.exists(temp):
       os.unlink(temp)
   return {"id": job_id, "session_id": session_id, "status": job["status"], "review": job.get("review"),
+    **({"effort_observation": job["effort_observation"]} if job.get("effort_observation") else {}),
     "result_file": str(target), "result_chars": len(text), "result_sha256": digest,
     "result_delivery_complete": complete, "result_text_included": False, "result_file_reused": reused,
     "next_result_call": None if complete else next_call(st.job(job_id)),

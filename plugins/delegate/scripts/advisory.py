@@ -729,7 +729,7 @@ def recommend(
       prov = providers.get(role.get("provider", "claude"), {})
       assessed = routing_policy.assess(profile)["complexity"] if profile else "standard"
       pref = ("opus", "sonnet") if assessed == "complex" else ("sonnet", "opus")
-      eff = "high" if assessed == "complex" else "medium"
+      eff = routing_policy.claude_effort(routing_policy.assess(profile)) if profile else "medium"
       model = _pick_model(pref, pref[0], "claude", role, prov, cfg, "sonnet")
       return _pack(
         "delegate", "frontend", "claude-builder", model, eff, sensitive_scope=sensitive,
