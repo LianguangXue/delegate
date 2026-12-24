@@ -528,6 +528,7 @@ def collect(db: Ledger, cfg: dict, *, apply: bool = False, now: float | None = N
               "collected_at",
               "await_completion",
               "request_id",
+              "adopted_by",
               "request_signature",
               "usage_delta",
               "usage",

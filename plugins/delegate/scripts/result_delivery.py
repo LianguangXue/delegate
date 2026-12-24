@@ -202,15 +202,18 @@ def report_preview(job: dict[str, Any]) -> dict[str, Any]:
 
 def deliver_brief(job: dict[str, Any], brief: str) -> dict[str, Any]:
   """Deliver the exact full report via a private artifact and the worker's summary in-band."""
+  caller_sid = job["session_id"]
   try:
     digest = fingerprint(job["result"])
     if len(job["result"]) <= 1850 and "## Details" not in job["result"]:
       value = {k: job[k] for k in ("id", "session_id", "status", "review", "result", "effort_observation") if k in job}
       return page(job, value, 0, digest, DEFAULT_LIMIT)
-    artifact_receipt = artifact(job["session_id"], job["id"], expected_sha=digest, managed=True)
+    artifact_receipt = artifact(caller_sid, job["id"], expected_sha=digest, managed=True)
   except (OSError, ValueError):
     # The caller can still retrieve every character through the ordinary paging protocol.
-    return {**report_preview(st.job(job["id"])), "delivery_note": "Full artifact unavailable; use next_result_call for the report."}
+    import handoff
+    return {**report_preview(handoff.job_view_for_caller(st.job(job["id"]), caller_sid)),
+            "delivery_note": "Full artifact unavailable; use next_result_call for the report."}
   return {**artifact_receipt, "summary_text": brief, "summary_source": "worker", "result_view": "summary",
           "job_id": job["id"], "reread_result_call": next_call(job, expected=artifact_receipt["result_sha256"])}
 
@@ -228,7 +231,10 @@ def proof(job: dict[str, Any]) -> tuple[str, list[list[int]], bool]:
   """Use coverage only for the current text, never a stale legacy collection flag."""
   text = job.get("result") or ""
   digest = fingerprint(text)
-  delivery = job.get("result_delivery") or {}
+  if job.get("_view"):
+    delivery = (job.get("adopted_collections") or {}).get(job["session_id"]) or {}
+  else:
+    delivery = job.get("result_delivery") or {}
   ranges = delivery.get("ranges", []) if delivery.get("sha256") == digest else []
   complete = delivery.get("complete") is True and ranges == [[0, len(text)]]
   return digest, ranges, complete
@@ -346,7 +352,7 @@ def compact(value: dict[str, Any]) -> dict[str, Any]:
 
 
 def acknowledge(job: dict[str, Any], digest: str, start: int, end: int, total: int,
-                source: str = "complete result tool delivery") -> bool:
+                source: str = "complete result tool delivery", caller_session_id: str = "") -> bool:
   """Collect only a terminal result whose entire current text has been returned by tool calls."""
   if job["status"] in ACTIVE - {"orphaned"}:
     return False
@@ -354,7 +360,12 @@ def acknowledge(job: dict[str, Any], digest: str, start: int, end: int, total: i
     current = st.job(job["id"])
     if current["status"] in ACTIVE - {"orphaned"} or fingerprint(current.get("result") or "") != digest:
       return False
-    previous = current.get("result_delivery") or {}
+    effective_sid = caller_session_id or job["session_id"]
+    is_adopter = effective_sid != current["session_id"]
+    if is_adopter:
+      previous = (current.get("adopted_collections") or {}).get(effective_sid) or {}
+    else:
+      previous = current.get("result_delivery") or {}
     ranges = previous.get("ranges", []) if previous.get("sha256") == digest else []
     ranges = sorted([*ranges, [start, end]])
     merged = []
@@ -366,12 +377,19 @@ def acknowledge(job: dict[str, Any], digest: str, start: int, end: int, total: i
     if len(merged) > 256:
       raise ValueError("Too many disjoint result pages; collect sequentially from result_offset=0")
     complete = bool(merged and merged[0] == [0, total])
-    current["result_delivery"] = {"sha256": digest, "total_chars": total, "ranges": merged,
-                                  "complete": complete, "last_page_at": time.time()}
-    if complete:
-      current.update(collected_at=time.time(), collection_source=source)
-    elif previous.get("sha256") != digest:
-      current.pop("collected_at", None)
+    entry = {"sha256": digest, "total_chars": total, "ranges": merged,
+             "complete": complete, "last_page_at": time.time()}
+    if is_adopter:
+      if complete:
+        entry["collected_at"] = time.time()
+        entry["collection_source"] = source
+      current.setdefault("adopted_collections", {})[effective_sid] = entry
+    else:
+      current["result_delivery"] = entry
+      if complete:
+        current.update(collected_at=time.time(), collection_source=source)
+      elif previous.get("sha256") != digest:
+        current.pop("collected_at", None)
     st.write("job-" + current["id"] + ".json", current)
   return complete
 
@@ -419,9 +437,13 @@ def page(job: dict[str, Any], value: dict[str, Any], offset: int, limit: int, ex
 
 def export(session_id: str, job_id: str, destination: str, force: bool = False, *, expected_sha: str = "") -> dict[str, Any]:
   """Publish the exact full report as a parent-requested artifact before marking delivery."""
+  import handoff
   from lifecycle import reconcile
+  raw = st.job(job_id)
+  if raw["session_id"] != session_id and not handoff.is_adopted(session_id, raw):
+    raise ValueError("Job belongs to another session")
   job = reconcile(job_id)
-  if job["session_id"] != session_id:
+  if job["session_id"] != session_id and not handoff.is_adopted(session_id, job):
     raise ValueError("Job belongs to another session")
   if job["status"] in ACTIVE - {"orphaned"}:
     raise ValueError("Job is still active; use the managed waiter before exporting its terminal report")
@@ -461,22 +483,25 @@ def export(session_id: str, job_id: str, destination: str, force: bool = False, 
         os.replace(temp, target)
       else:
         os.link(temp, target)
-    complete = acknowledge(job, digest, 0, len(text), len(text), source="full report artifact export")
+    complete = acknowledge(job, digest, 0, len(text), len(text),
+                           source="full report artifact export", caller_session_id=session_id)
   finally:
     if temp and os.path.exists(temp):
       os.unlink(temp)
+  view = handoff.job_view_for_caller(st.job(job_id), session_id)
   return {"id": job_id, "session_id": session_id, "status": job["status"], "review": job.get("review"),
     **({"effort_observation": job["effort_observation"]} if job.get("effort_observation") else {}),
     "result_file": str(target), "result_chars": len(text), "result_sha256": digest,
     "result_delivery_complete": complete, "result_text_included": False, "result_file_reused": reused,
-    "next_result_call": None if complete else next_call(st.job(job_id)),
+    "next_result_call": None if complete else next_call(view),
     "note": "Full report exported, not accepted; read the artifact and verify evidence before acceptance"}
 
 
 def artifact(session_id: str, job_id: str, *, expected_sha: str = "", managed: bool = False) -> dict[str, Any]:
   """Export to a private immutable report artifact without granting arbitrary MCP writes."""
+  import handoff
   job = st.job(job_id)
-  if job["session_id"] != session_id:
+  if job["session_id"] != session_id and not handoff.is_adopted(session_id, job):
     raise ValueError("Job belongs to another session")
   directory = st.root() / "reports"
   if directory.is_symlink():
@@ -488,7 +513,7 @@ def artifact(session_id: str, job_id: str, *, expected_sha: str = "", managed: b
     # Record ownership before publication. GC only considers this reserved name and digest.
     with st.locked():
       current = st.job(job_id)
-      if current["session_id"] != session_id or fingerprint(current.get("result") or "") != digest:
+      if (current["session_id"] != session_id and not handoff.is_adopted(session_id, current)) or fingerprint(current.get("result") or "") != digest:
         raise ValueError("Report changed before export; retrieve the current result")
       owned = current.setdefault("managed_report_digests", [])
       if digest not in owned and not path.exists():

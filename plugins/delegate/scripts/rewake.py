@@ -247,7 +247,7 @@ def watch(payload: dict[str, Any]) -> bool:
       st.try_coordination_lock(streams)
     except BlockingIOError:
       return False
-    token = completion.register(jid, "claude-asyncRewake")
+    token = completion.register(jid, "claude-asyncRewake", session_id=sid)
     heartbeat_at = 0.0
     try:
       while True:

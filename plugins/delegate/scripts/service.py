@@ -3,6 +3,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
+import contextlib
 import copy
 import hashlib
 import inspect
@@ -20,6 +21,7 @@ from codex_rpc import CodexRPC, models
 from lifecycle import ACTIVE, watch_child, execution_host, alive, identity, reconcile, cancel_orphan, group_running, has_active_group
 import budget
 import gc_store
+import handoff
 import thread_cleanup
 import credentials
 import accounting
@@ -1767,6 +1769,7 @@ def _dispatch(session_id: str, agent: str, model: str, effort: str, task: str, a
     return {**summary(st.job(job_id)), "dispatch_state":"created"}
   try:
     child = subprocess.Popen([sys.executable, str(Path(image["path"]) / "worker.py"), job_id],
+                             env=st.worker_environment(),
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                              start_new_session=True)
   except OSError as exc:
@@ -1815,21 +1818,61 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
     raise ValueError("subject_verdict is only for verify and must be passed, needs-work, or blocked")
   state = st.session(session_id)
   if action == "list":
-    reconciled = [reconcile(j) for j in state["jobs"][-50:]]
-    return [summary(j) for j in reconciled] if detail else [_compact_job_item(j) for j in reconciled]
+    items = []
+    for jid in state["jobs"][-50:]:
+      if st.read("job-" + st.key(jid) + ".json") is None:
+        continue
+      rec = reconcile(jid)
+      items.append(summary(rec) if detail else _compact_job_item(rec))
+    for jid, meta in list((state.get("adopted_jobs") or {}).items())[-50:]:
+      raw_j = st.read("job-" + st.key(jid) + ".json")
+      if not isinstance(raw_j, dict) or raw_j.get("session_id") != meta.get("origin_session_id"):
+        continue
+      rec = reconcile(jid)
+      view = handoff.job_view_for_caller(rec, session_id)
+      row = summary(view) if detail else _compact_job_item(view)
+      row["adopted"] = True
+      if meta.get("am_task_id"):
+        row["am_task_id"] = meta["am_task_id"]
+      items.append(row)
+    return items
   if job_id.startswith("l"):
-    job_id=st.session(session_id).get("lifecycle_heads",{}).get(job_id,"")
+    resolved_id = state.get("lifecycle_heads", {}).get(job_id, "")
+    if not resolved_id:
+      for ajid, meta in (state.get("adopted_jobs") or {}).items():
+        origin_state = st.read("session-" + st.key(str(meta.get("origin_session_id") or "")) + ".json") or {}
+        if origin_state.get("lifecycle_heads", {}).get(job_id) == ajid:
+          resolved_id = ajid
+          break
+    job_id = resolved_id
     if not job_id:raise ValueError("Unknown logical task in this session")
-  value = reconcile(job_id)
-  if value["session_id"] != session_id:
+  raw_job = st.job(job_id)
+  is_owner = raw_job["session_id"] == session_id
+  adopted_meta = None if is_owner else handoff.is_adopted(session_id, raw_job)
+  if not is_owner and not adopted_meta:
     raise ValueError("Job belongs to another session")
-  if value["status"] == "orphaned" and action in {"status", "inspect", "result", "watch"}:
+  if not is_owner:
+    if action in {"detach", "archive", "retain"}:
+      raise ValueError("Action requires the original session")
+    if action in {"cancel", "runtime", "extend", "tell", "verify"} and not handoff.verify_live_adopt_epoch(session_id, raw_job):
+      raise ValueError("Adopted job control requires an active current AM lease epoch")
+  def _fenced_lock() -> tuple[Any, str | None]:
+    if is_owner or not adopted_meta:
+      return contextlib.nullcontext(), None
+    locked_root = str(Path(str(adopted_meta["am_root"])).resolve())
+    return handoff.am_store_lock(locked_root), locked_root
+  value = reconcile(job_id)
+  view = value if is_owner else handoff.job_view_for_caller(value, session_id)
+  if is_owner and value["status"] == "orphaned" and action in {"status", "inspect", "result", "watch"}:
     value = reconcile(job_id, reap=True)
+    view = value
   if action=="history":
     if not value.get("schedule"):raise ValueError("Only scheduler attempts have a logical history")
     logical=value["schedule"]["logical_id"]
-    ids=state.get("lifecycle_attempts",{}).get(logical,[job_id])
-    return {"logical_task_id":logical,"latest":state.get("lifecycle_heads",{}).get(logical),"attempts":[
+    owner_state = state if is_owner else st.session(value["session_id"])
+    ids=[i for i in owner_state.get("lifecycle_attempts",{}).get(logical,[job_id])
+         if (st.read("job-"+st.key(i)+".json") or {}).get("session_id")==value["session_id"]]
+    return {"logical_task_id":logical,"latest":owner_state.get("lifecycle_heads",{}).get(logical),"attempts":[
       {"attempt_id":v["id"],"attempt_number":v["schedule"]["attempt"],"parent_attempt":v["schedule"].get("parent_attempt"),
        "status":v["status"],"wake_mode":v["schedule"].get("wake_mode"),"retention_state":v.get("retention_state","hot")}
       for v in (st.job(i) for i in ids)]}
@@ -1851,15 +1894,17 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
             "logical_task_id":value["schedule"]["logical_id"],"proof":value.get("lifecycle_evidence",{}),
             "reason":"Full report expired; this attempt cannot be resumed"}
   if action == "status":
-    status = summary(value)
+    status = summary(view)
     dispatch_metrics.capture_poll(value)
-    if followup := result_delivery.review_followup(value):
+    if is_owner and (followup := result_delivery.review_followup(value)):
       status["review_followup"] = followup
     return status
   if action == "watch":
+    if not is_owner:
+      return summary(view)
     return summary(st.update_job(job_id, completion_mode="notify"))
   if action == "inspect":
-    return {**summary(value), "inspection": runtime.inspect(value)}
+    return {**summary(view), "inspection": runtime.inspect(value)}
   if action in {"runtime", "extend"}:
     maximum = st.config()["max_timeout_seconds"]
     if type(wait_seconds) is not int or not 0 <= wait_seconds <= 50:
@@ -1873,8 +1918,11 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
     if timeout_seconds is not None:
       runtime.validate(timeout_seconds, maximum)
     if timeout_seconds is not None or extend_seconds is not None:
-      with st.locked():
+      lock_ctx, locked_root = _fenced_lock()
+      with lock_ctx, st.locked():
         current = st.job(job_id)
+        if not is_owner and not handoff.verify_live_adopt_epoch(session_id, current, expected_am_root=locked_root):
+          raise ValueError("Adopted job control requires an active current AM lease epoch")
         if current.get("runtime_control_version") != 1:
           raise ValueError("Worker predates live runtime controls and cannot safely extend in place. "
             "Do not assume a record edit changes its running code; collect/resume only after it ends. "
@@ -1908,7 +1956,7 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
           break
         time.sleep(min(0.25, max(0, until-time.monotonic())))
         value = st.job(job_id)
-    result = summary(value)
+    result = summary(value if is_owner else handoff.job_view_for_caller(value, session_id))
     result["runtime"]["allowed_timeout_seconds"] = runtime.bounds(maximum)
     result["runtime"]["last_change"] = value.get("runtime_change")
     result["runtime"]["request_superseded"] = value.get("runtime_revision", 0) != requested_revision
@@ -1935,13 +1983,17 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
       with st.locked():
         value = st.job(job_id)
         if value["status"] in ACTIVE - {"orphaned"}:
-          value["wait_count"] = value.get("wait_count", 0) + 1
-          st.write("job-" + st.key(job_id) + ".json", value)
+          if is_owner:
+            value["wait_count"] = value.get("wait_count", 0) + 1
+            st.write("job-" + st.key(job_id) + ".json", value)
           anti_polling = True
     dispatch_metrics.capture_poll(value)
+    view = value if is_owner else handoff.job_view_for_caller(value, session_id)
+    if anti_polling and not is_owner:
+      view["wait_count"] = 1
     def _with_wait_hint(payload: dict[str, Any]) -> dict[str, Any]:
       if anti_polling:
-        notice = payload.get("completion") or completion.describe(value)
+        notice = payload.get("completion") or completion.describe(view)
         if not notice["watcher_active"]:
           payload["anti_polling_notice"] = (
             f"Still running. Run `{notice['wait_command']}` once in host background using completion.wait_stdin."
@@ -1949,24 +2001,24 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
           payload.setdefault("completion", notice)
       return payload
     if result_view == "auto" and not detail and not result_offset and not result_sha256 and value["status"] in ACTIVE - {"orphaned"}:
-      active = result_delivery.job_head(summary(value))
+      active = result_delivery.job_head(summary(view))
       return _with_wait_hint({**active, "result_view": "status", "result_text_included": False,
                               "result_delivery_complete": False})
     if result_view == "file":
       if value["status"] in ACTIVE - {"orphaned"}:
-        return _with_wait_hint(result_delivery.receipt(value))
+        return _with_wait_hint(result_delivery.receipt(view))
       return result_delivery.artifact(session_id, job_id)
-    digest, ranges, complete = result_delivery.proof(value)
+    digest, ranges, complete = result_delivery.proof(view)
     if result_view == "summary":
-      return _with_wait_hint(result_delivery.report_preview(value))
+      return _with_wait_hint(result_delivery.report_preview(view))
     if result_view == "trace":
-      return _with_wait_hint(result_delivery.trace_receipt(value))
+      return _with_wait_hint(result_delivery.trace_receipt(view))
     if result_view == "auto" and not result_offset and not result_sha256 and ranges:
-      return result_delivery.receipt(value, unchanged=True)
+      return result_delivery.receipt(view, unchanged=True)
     if result_view == "auto" and not detail and not result_offset and not result_sha256 and value["status"] == "completed":
       if brief := result_delivery.report_brief(value.get("result") or ""):
-        return result_delivery.deliver_brief(value, brief)
-    result = summary(value, result=True)
+        return result_delivery.deliver_brief(view, brief)
+    result = summary(view, result=True)
     if not detail:
       usage = accounting.job_usage(value)
       result["observed_tokens"] = accounting.totals([usage]) if usage else None
@@ -1976,48 +2028,66 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
         "input_access", "runtime_image", "workspace_setup", "source_snapshot",
       ):
         result.pop(field, None)
-    return _with_wait_hint(result_delivery.page(value, result, result_offset, result_limit, result_sha256))
+    return _with_wait_hint(result_delivery.page(view, result, result_offset, result_limit, result_sha256))
   if action == "cancel":
-    if value.get("phase")=="waiting_capacity":
+    lock_ctx, locked_root = _fenced_lock()
+    with lock_ctx:
+      need_orphan_cancel = False
       with st.locked():
-        current=st.job(job_id)
-        if current.get("phase")=="waiting_capacity" and current["status"]=="scheduled":
-          scheduler.settle_locked(current,"cancelled","Cancelled by parent before admission")
-          return summary(current)
-    if value["status"] == "orphaned":
-      return summary(cancel_orphan(job_id))
-    if value["status"] not in ACTIVE:
-      return summary(value)
-    return summary(st.update_job(job_id, cancel_requested=True))
+        current = st.job(job_id)
+        if not is_owner and not handoff.verify_live_adopt_epoch(session_id, current, expected_am_root=locked_root):
+          raise ValueError("Adopted job control requires an active current AM lease epoch")
+        if current.get("phase") == "waiting_capacity" and current["status"] == "scheduled":
+          scheduler.settle_locked(current, "cancelled", "Cancelled by parent before admission")
+          return summary(current if is_owner else handoff.job_view_for_caller(current, session_id))
+        if current["status"] == "orphaned":
+          need_orphan_cancel = True
+        elif current["status"] not in ACTIVE:
+          return summary(current if is_owner else handoff.job_view_for_caller(current, session_id))
+        else:
+          current["cancel_requested"] = True
+          st.write("job-" + st.key(job_id) + ".json", current)
+          return summary(current if is_owner else handoff.job_view_for_caller(current, session_id))
+      if need_orphan_cancel:
+        cancelled = cancel_orphan(job_id)
+        return summary(cancelled if is_owner else handoff.job_view_for_caller(cancelled, session_id))
   if action == "tell":
     if not message.strip() or len(message) > 20000:
       raise ValueError("Message must contain 1..20000 characters")
     if value["provider"]["kind"] != "codex":
       raise ValueError("This backend cannot steer live; collect the result then resume with the instruction")
-    with st.locked():
+    lock_ctx, locked_root = _fenced_lock()
+    with lock_ctx, st.locked():
       value = st.job(job_id)
+      if not is_owner and not handoff.verify_live_adopt_epoch(session_id, value, expected_am_root=locked_root):
+        raise ValueError("Adopted job control requires an active current AM lease epoch")
       if value["status"] not in ACTIVE:
         raise ValueError("Job ended; use delegate_run with resume_job")
       value["messages"].append({"text": message, "status": "queued", "created_at": time.time()})
       st.write("job-" + st.key(job_id) + ".json", value)
-    return summary(value)
+    return summary(value if is_owner else handoff.job_view_for_caller(value, session_id))
   if action == "verify":
+    err_target = value if is_owner else view
     if not isinstance(subject_evidence, str) or (subject_evidence and subject_verdict is None):
-      raise at.VerificationError(value, "subject_evidence", "subject_evidence requires an explicit subject_verdict")
+      raise at.VerificationError(err_target, "subject_evidence", "subject_evidence requires an explicit subject_verdict")
     if subject_verdict is not None and subject_verdict not in at.SUBJECT_VERDICTS:
-      raise at.VerificationError(value, "subject_verdict", "choose passed, needs-work, or blocked for the reviewed subject")
+      raise at.VerificationError(err_target, "subject_verdict", "choose passed, needs-work, or blocked for the reviewed subject")
     if value["status"] in ACTIVE:
-      raise at.VerificationError(value, "status", f"job is {value['status']}; wait for a terminal result", action="status")
+      raise at.VerificationError(err_target, "status", f"job is {value['status']}; wait for a terminal result", action="status")
     if verdict not in at.REPORT_VERDICTS:
-      raise at.VerificationError(value, "verdict", "choose accepted, needs-work, or blocked for the delivered report")
+      raise at.VerificationError(err_target, "verdict", "choose accepted, needs-work, or blocked for the delivered report")
     if not isinstance(evidence, str) or not evidence.strip():
-      raise at.VerificationError(value, "evidence", "give concrete evidence from the job or your checks")
-    with st.locked():
+      raise at.VerificationError(err_target, "evidence", "give concrete evidence from the job or your checks")
+    lock_ctx, locked_root = _fenced_lock()
+    with lock_ctx, st.locked():
       value = st.job(job_id)
+      if not is_owner and not handoff.verify_live_adopt_epoch(session_id, value, expected_am_root=locked_root):
+        raise ValueError("Adopted job control requires an active current AM lease epoch")
       if (verdict == "accepted" or subject_verdict == "passed") and (
           value["status"] != "completed" or value.get("error")):
         field = "verdict" if verdict == "accepted" else "subject_verdict"
-        raise at.VerificationError(value, field, "Only successfully completed jobs can supply an accepted report or passing subject")
+        raise at.VerificationError(value if is_owner else handoff.job_view_for_caller(value, session_id),
+                                   field, "Only successfully completed jobs can supply an accepted report or passing subject")
       if subject_verdict is not None:
         value["subject_evidence"] = (subject_evidence.strip() or evidence)[:4000]
       elif value.get("subject_verdict") and "subject_evidence" not in value:
@@ -2027,7 +2097,7 @@ def jobs(session_id: str, action: str = "list", job_id: str = "", message: str =
       st.write("job-" + st.key(job_id) + ".json", value)
       if value.get("task_id"):
         ledger = st.read("task-" + st.key(value["task_id"]) + ".json", {})
-        if ledger.get("status") == "closed" and ledger.get("session_id") == session_id and job_id in ledger.get("jobs", []):
+        if ledger.get("status") == "closed" and ledger.get("session_id") == value["session_id"] and job_id in ledger.get("jobs", []):
           accounting.calibrate_locked(ledger)
-    return result_delivery.receipt(value)
+    return result_delivery.receipt(value if is_owner else handoff.job_view_for_caller(value, session_id))
   raise ValueError("Unknown job action")

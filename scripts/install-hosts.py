@@ -2,6 +2,7 @@
 """Install local host adapters without credentials, account changes or source rewrites."""
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -274,10 +275,148 @@ def build_launcher_text(
   )
 
 
+def _toml_string(value: str) -> str:
+  """Encode a TOML basic string preserving Unicode characters cleanly."""
+  return json.dumps(value, ensure_ascii=False)
+
+
+def _toml_equal(a: object, b: object) -> bool:
+  """Compare parsed TOML values recursively with NaN equality semantics."""
+  if isinstance(a, float) and isinstance(b, float):
+    if math.isnan(a) and math.isnan(b):
+      return True
+    return a == b
+  if type(a) is not type(b):
+    return False
+  if isinstance(a, dict) and isinstance(b, dict):
+    return a.keys() == b.keys() and all(_toml_equal(a[k], b[k]) for k in a)
+  if isinstance(a, list) and isinstance(b, list):
+    return len(a) == len(b) and all(_toml_equal(x, y) for x, y in zip(a, b))
+  return a == b
+
+
+def _strip_top_level_empty_inline_mcp_servers(existing_text: str) -> str:
+  """Remove a top-level empty inline ``mcp_servers = {}`` (bare, quoted, or escaped key) without touching multiline strings."""
+  out_lines: list[str] = []
+  in_table = False
+  in_multiline: str | None = None
+  for line in existing_text.splitlines(keepends=True):
+    stripped = line.strip()
+    if in_multiline is not None:
+      out_lines.append(line)
+      if in_multiline in line:
+        # Toggle out if an odd number of unescaped delimiters appear on this line
+        if line.count(in_multiline) % 2 == 1:
+          in_multiline = None
+      continue
+    if not in_table:
+      if stripped.startswith("["):
+        in_table = True
+      else:
+        try:
+          single = tomllib.loads(line)
+        except tomllib.TOMLDecodeError:
+          single = None
+        if isinstance(single, dict) and single == {"mcp_servers": {}}:
+          continue
+        for delim in ('"""', "'''"):
+          if line.count(delim) % 2 == 1:
+            in_multiline = delim
+            break
+    out_lines.append(line)
+  return "".join(out_lines)
+
+
+def _render_codex_delegate_toml(existing_text: str, binary: Path, state: str, codex_home: str, claude_dir: str) -> str:
+  """Merge ``[mcp_servers.delegate]`` into Codex TOML in memory and validate before writing.
+
+  Preserves valid configs unchanged (including multiline strings and NaN floats), strips only
+  conflicting top-level empty inline ``mcp_servers = {}`` (including quoted/escaped keys), and
+  fails closed on non-empty inline tables rather than corrupting TOML.
+
+  Args:
+    existing_text: Current ``config.toml`` contents (may be empty).
+    binary: Managed ``delegate-agent`` launcher path.
+    state: ``DELEGATE_STATE_DIR`` path string.
+    codex_home: Scheduler-consistent ``CODEX_HOME`` path string.
+    claude_dir: ``CLAUDE_CONFIG_DIR`` path string.
+
+  Returns:
+    Validated full TOML text ready for atomic replacement.
+
+  Raises:
+    ValueError: If ``delegate`` already exists, inline table is non-empty, or merged TOML fails validation.
+  """
+  old = tomllib.loads(existing_text) if existing_text.strip() else {}
+  if "delegate" in (old.get("mcp_servers") or {}):
+    raise ValueError("Codex delegate MCP already exists; inspect before replacing")
+  block = (
+    "\n[mcp_servers.delegate]\n"
+    "startup_timeout_sec = 30\n"
+    "tool_timeout_sec = 180\n"
+    "command = " + _toml_string(str(binary)) + "\n"
+    'args = ["host-mcp", "codex"]\n'
+    "\n[mcp_servers.delegate.env]\n"
+    "DELEGATE_STATE_DIR = " + _toml_string(state) + "\n"
+    "CODEX_HOME = " + _toml_string(codex_home) + "\n"
+    "CLAUDE_CONFIG_DIR = " + _toml_string(claude_dir) + "\n"
+  )
+  base = existing_text if (not existing_text or existing_text.endswith("\n")) else existing_text + "\n"
+  candidate = base + block
+  try:
+    parsed = tomllib.loads(candidate)
+  except tomllib.TOMLDecodeError:
+    if old.get("mcp_servers") == {}:
+      stripped_base = _strip_top_level_empty_inline_mcp_servers(existing_text)
+      if stripped_base and not stripped_base.endswith("\n"):
+        stripped_base += "\n"
+      candidate = stripped_base + block
+      parsed = tomllib.loads(candidate)
+    elif isinstance(old.get("mcp_servers"), dict) and old["mcp_servers"]:
+      raise ValueError("Convert inline non-empty `mcp_servers = { ... }` to standard TOML tables before installing")
+    else:
+      raise
+  old_without = {k: v for k, v in old.items() if k != "mcp_servers"}
+  new_without = {k: v for k, v in parsed.items() if k != "mcp_servers"}
+  other_servers = {k: v for k, v in (parsed.get("mcp_servers") or {}).items() if k != "delegate"}
+  old_servers = old.get("mcp_servers") or {}
+  if not _toml_equal(new_without, old_without) or not _toml_equal(other_servers, old_servers):
+    raise ValueError("Unexpected Codex config changes during TOML merge; aborting without write")
+  return candidate
+
+
+def _install_orca_codex(repo: Path, home: Path, binary: Path, state: str, native_codex: str, native_claude: str) -> None:
+  """Install Orca Codex MCP config safely without touching launcher, resolver, or runtime_image."""
+  if binary.is_symlink() or not binary.is_file() or "# managed by delegate host installer" not in binary.read_text():
+    raise ValueError("Install the managed delegate-agent launcher first before running `install-hosts.py orca`")
+  skill_src = repo / "hosts/codex"
+  skill_dst = home / ".codex/skills/delegate"
+  # Preflight skill link BEFORE mutating config.toml so failures never leave partial state
+  if ((skill_dst.exists() or skill_dst.is_symlink())
+      and not (skill_dst.is_symlink() and skill_dst.resolve() == skill_src.resolve())):
+    raise ValueError("Skill/launcher target already exists: " + str(skill_dst))
+  config = home / ".codex" / "config.toml"
+  if config.is_symlink():
+    raise ValueError("Refusing to overwrite symlinked Codex config.toml: " + str(config))
+  had_config = config.exists()
+  existing = config.read_text(encoding="utf-8") if had_config else ""
+  candidate = _render_codex_delegate_toml(existing, binary, state, native_codex, native_claude)
+  bak = backup(config)
+  _atomic_write(config, candidate, 0o600)
+  try:
+    link(skill_src, skill_dst)
+  except Exception:
+    if had_config and bak and bak.exists():
+      _atomic_write(config, bak.read_text(encoding="utf-8"), 0o600)
+    elif not had_config:
+      config.unlink(missing_ok=True)
+    raise
+
+
 def main() -> None:
-  """Install or refresh managed Codex, DSH, and Antigravity host adapters for delegate."""
+  """Install or refresh managed Codex, DSH, Antigravity, and Orca host adapters for delegate."""
   parser = argparse.ArgumentParser()
-  parser.add_argument("host", choices=["codex", "dsh", "antigravity", "all"])
+  parser.add_argument("host", choices=["codex", "dsh", "antigravity", "orca", "all"])
   parser.add_argument(
     "--dsh-profile",
     default="web",
@@ -292,6 +431,16 @@ def main() -> None:
   repo = Path(__file__).resolve().parents[1]
   home = Path.home()
   binary = home / ".local/bin/delegate-agent"
+  if args.host == "orca":
+    state = str(Path(os.environ.get("DELEGATE_STATE_DIR", str(home / ".claude/delegate"))).resolve())
+    native_codex = str(Path(os.environ.get("CODEX_HOME", str(home / ".codex"))).resolve())
+    native_claude = str(Path(os.environ.get("CLAUDE_CONFIG_DIR", str(home / ".claude"))).resolve())
+    _install_orca_codex(repo, home, binary, state, native_codex, native_claude)
+    print(
+      "Installed Orca Codex delegate MCP into ~/.codex/config.toml (mirrored by Orca into codex-runtime-home) "
+      "without modifying shared launcher or runtime image."
+    )
+    return
   if args.refresh_launcher:
     if binary.is_symlink() or not binary.is_file() or "# managed by delegate host installer" not in binary.read_text():
       raise ValueError("Only an existing managed launcher can be refreshed")

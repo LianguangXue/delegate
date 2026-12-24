@@ -661,6 +661,7 @@ def launch(job: dict, ticket: str) -> None:
     prelaunch(job)
     child = subprocess.Popen(
       [sys.executable, "-B", str(Path(job["runtime_image"]["path"]) / "worker.py"), job["id"], ticket],
+      env=st.worker_environment(),
       stdin=subprocess.DEVNULL,
       stdout=subprocess.DEVNULL,
       stderr=subprocess.DEVNULL,

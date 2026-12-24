@@ -1,13 +1,294 @@
 """Versioned, retryable handoffs to am; neither component owns the other's task state."""
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+import fcntl
 import hashlib
+import hmac
 import json
+import os
 import subprocess
 import time
 
 import storage as st
 from lifecycle import ACTIVE
+
+
+@contextmanager
+def am_store_lock(am_root: str | Path) -> Iterator[None]:
+  """Acquire AM's advisory store lock before ``st.locked()`` to serialize epoch fencing."""
+  lock_file = Path(am_root).expanduser().resolve() / ".lock"
+  with lock_file.open("a+", encoding="utf-8") as handle:
+    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+    try:
+      yield
+    finally:
+      fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _orca_index_key(root: Path, am_task_id: str) -> str:
+  """Return stable index key for an ``(am_root, am_task_id)`` Orca bot container."""
+  return hashlib.sha256((str(root.resolve()) + ":" + am_task_id).encode("utf-8")).hexdigest()[:32]
+
+
+def _resolve_am_root(am_root: str) -> Path:
+  """Resolve canonical AM store directory from explicit arg or ``am where``."""
+  if not am_root:
+    am_root = subprocess.run(["am", "where"], capture_output=True, text=True, check=True, timeout=5).stdout.strip()
+  root = Path(am_root).expanduser().resolve()
+  if not (root / "config.json").is_file():
+    raise ValueError("Requires an existing am store")
+  return root
+
+
+def _read_am_json(path: Path) -> dict[str, Any]:
+  """Read a regular AM JSON file safely."""
+  if not path.is_file() or path.is_symlink():
+    raise ValueError(f"Missing AM record: {path.name}")
+  value = json.loads(path.read_text(encoding="utf-8"))
+  if not isinstance(value, dict):
+    raise ValueError(f"Invalid AM record: {path.name}")
+  return value
+
+
+def _lease_is_live(lease: dict[str, Any], expected_epoch: int) -> bool:
+  """Verify an AM lease matches ``expected_epoch`` and has not expired."""
+  if type(lease.get("lease_epoch")) is not int or lease.get("lease_epoch") != expected_epoch:
+    return False
+  raw_exp = lease.get("expires")
+  if not isinstance(raw_exp, str) or not raw_exp:
+    return False
+  try:
+    expires = datetime.fromisoformat(raw_exp)
+  except ValueError:
+    return False
+  now_dt = datetime.now(timezone.utc) if expires.tzinfo else datetime.now()
+  return expires > now_dt
+
+
+def verify_am_claim(root: Path, am_task_id: str, claim_token: str) -> int:
+  """Verify ``claim_token`` against the AM task record and its live lease; return ``lease_epoch``."""
+  st.key(am_task_id)
+  if not isinstance(claim_token, str) or not claim_token.strip():
+    raise ValueError("Adopt requires claim_token from `am orca resume --claim`")
+  task_doc = _read_am_json(root / "tasks" / (am_task_id + ".json"))
+  epoch = task_doc.get("lease_epoch")
+  expected_hash = task_doc.get("claim_token_sha256") or ""
+  if type(epoch) is not int or epoch < 1 or not isinstance(expected_hash, str) or not expected_hash:
+    raise ValueError("AM task has no active claimable lease epoch")
+  actual_hash = hashlib.sha256(claim_token.strip().encode("utf-8")).hexdigest()
+  if not hmac.compare_digest(actual_hash, expected_hash):
+    raise ValueError("Invalid claim_token for AM task")
+  lease_doc = _read_am_json(root / "leases" / (am_task_id + ".json"))
+  if not _lease_is_live(lease_doc, epoch):
+    raise ValueError("AM lease is expired or epoch has advanced")
+  return epoch
+
+
+def is_adopted(session_id: str, job: dict[str, Any]) -> dict[str, Any] | None:
+  """Return verified adoption metadata when ``session_id`` legitimately adopted ``job``."""
+  if not session_id or not isinstance(job, dict) or not job.get("id"):
+    return None
+  rec = (st.session(session_id).get("adopted_jobs") or {}).get(job["id"])
+  if not isinstance(rec, dict):
+    return None
+  if rec.get("origin_session_id") != job.get("session_id"):
+    return None
+  return rec
+
+
+def verify_live_adopt_epoch(
+  session_id: str,
+  job: dict[str, Any],
+  *,
+  expected_am_root: str | Path | None = None,
+) -> bool:
+  """Confirm an adopter still holds the current live AM ``lease_epoch`` for ``job``."""
+  rec = is_adopted(session_id, job)
+  if not rec:
+    return False
+  try:
+    root = Path(str(rec["am_root"])).resolve()
+    if expected_am_root is not None and root != Path(expected_am_root).expanduser().resolve():
+      return False
+    am_task_id = st.key(str(rec["am_task_id"]))
+    epoch = rec.get("lease_epoch")
+    if type(epoch) is not int or epoch < 1:
+      return False
+    task_doc = _read_am_json(root / "tasks" / (am_task_id + ".json"))
+    if task_doc.get("lease_epoch") != epoch:
+      return False
+    lease_doc = _read_am_json(root / "leases" / (am_task_id + ".json"))
+    return _lease_is_live(lease_doc, epoch)
+  except (OSError, ValueError, KeyError, TypeError):
+    return False
+
+
+def job_view_for_caller(job: dict[str, Any], session_id: str) -> dict[str, Any]:
+  """Return a non-persistable caller-scoped view when rendering responses for an adopter."""
+  if job.get("session_id") == session_id:
+    return job
+  import result_delivery
+  view = {**job, "session_id": session_id, "origin_session_id": job.get("session_id"), "_view": True}
+  for field in ("collected_at", "collection_source", "result_delivery", "wait_count", "parent_polls"):
+    view.pop(field, None)
+  digest, _, complete = result_delivery.proof(view)
+  entry = (job.get("adopted_collections") or {}).get(session_id) or {}
+  if entry.get("sha256") == digest:
+    view["result_delivery"] = entry
+    if complete:
+      view.update(collected_at=entry.get("collected_at"), collection_source=entry.get("collection_source"))
+  return view
+
+
+def _register_orca_binding_locked(session_id: str, root: Path, am_task_id: str) -> dict[str, Any]:
+  """Persist independent ``orca_binding`` and update ``orca-bot-index.json`` (caller holds ``st.locked()``)."""
+  state = st.session(session_id)
+  if state.get("am_bindings"):
+    raise ValueError("Task-scoped am_bindings exist; refusing session-wide orca_binding")
+  binding = {"root": str(root), "task_id": am_task_id}
+  existing = state.get("orca_binding")
+  if existing and (existing.get("root") != binding["root"] or existing.get("task_id") != binding["task_id"]):
+    raise ValueError("Session already has an orca_binding to a different AM task")
+  state["orca_binding"] = {**binding, "bound_at": existing.get("bound_at", time.time()) if existing else time.time()}
+  orca_sid = os.environ.get("ORCA_AGENT_SESSION_ID", "").strip()
+  if orca_sid:
+    state["orca_session_id"] = orca_sid
+  st.save_session(session_id, state)
+
+  idx = st.read("orca-bot-index.json", {})
+  if not isinstance(idx, dict):
+    idx = {}
+  ikey = _orca_index_key(root, am_task_id)
+  entry = idx.get(ikey) if isinstance(idx.get(ikey), dict) else {"root": str(root), "task_id": am_task_id, "sessions": []}
+  sessions = [s for s in entry.get("sessions", []) if isinstance(s, str)]
+  if session_id not in sessions:
+    sessions.append(session_id)
+  entry["sessions"] = sessions[-32:]
+  entry["updated_at"] = time.time()
+  idx[ikey] = entry
+  st.write("orca-bot-index.json", idx)
+  return state["orca_binding"]
+
+
+def _eligible_jobs_for_origin(origin_sid: str, root: Path, am_task_id: str) -> list[str]:
+  """Return job IDs owned by ``origin_sid`` that strictly belong to ``(root, am_task_id)``."""
+  origin = st.read("session-" + st.key(origin_sid) + ".json")
+  if not isinstance(origin, dict):
+    return []
+  root_str = str(root)
+  all_jobs = [j for j in origin.get("jobs", []) if isinstance(j, str)]
+  # 1. If scoped am_bindings exist, always enforce scoped boundaries (never widen via session-wide fallback).
+  if origin.get("am_bindings"):
+    matched_scopes = [
+      b for b in (origin.get("am_bindings") or {}).values()
+      if isinstance(b, dict) and b.get("root") == root_str and b.get("task_id") == am_task_id
+    ]
+    if not matched_scopes:
+      return []
+    selected: list[str] = []
+    for jid in all_jobs[-100:]:
+      j = st.read("job-" + st.key(jid) + ".json")
+      if not isinstance(j, dict) or j.get("session_id") != origin_sid:
+        continue
+      for sc in matched_scopes:
+        if j.get("task_id") == sc.get("delegate_task_id") and (
+          not sc.get("work_item") or j.get("work_item") == sc.get("work_item")
+        ):
+          selected.append(jid)
+          break
+    return selected
+  # 2. Dedicated orca_binding or session-wide am_binding -> all jobs of origin_sid
+  ob = origin.get("orca_binding")
+  if isinstance(ob, dict) and ob.get("root") == root_str and ob.get("task_id") == am_task_id:
+    return all_jobs[-100:]
+  ab = origin.get("am_binding")
+  if isinstance(ab, dict) and ab.get("root") == root_str and ab.get("task_id") == am_task_id:
+    return all_jobs[-100:]
+  return []
+
+
+def adopt(session_id: str, am_task_id: str, claim_token: str, am_root: str = "") -> dict[str, Any]:
+  """Adopt jobs from prior sessions bound to the same Orca bot AM task after lease verification.
+
+  Does not automatically register a session-wide ``orca_binding`` on ``session_id`` so adopting
+  never widens publish visibility of unrelated jobs belonging to ``session_id``.
+  """
+  if os.environ.get("DELEGATE_WORKER"):
+    raise ValueError("Delegated workers cannot adopt jobs")
+  safe_sid = st.key(session_id)
+  st.key(am_task_id)
+  root = _resolve_am_root(am_root)
+
+  adopted_ids: list[str] = []
+  active_ids: list[str] = []
+  uncollected_ids: list[str] = []
+  with am_store_lock(root):
+    epoch = verify_am_claim(root, am_task_id, claim_token)
+    candidate_origins: list[str] = []
+    idx = st.read("orca-bot-index.json", {})
+    if isinstance(idx, dict):
+      entry = idx.get(_orca_index_key(root, am_task_id))
+      if isinstance(entry, dict):
+        for sid in entry.get("sessions", []):
+          if isinstance(sid, str) and sid != safe_sid and sid not in candidate_origins:
+            candidate_origins.append(sid)
+    pkt_dir = root / "integrations" / "delegate" / am_task_id
+    if pkt_dir.is_dir():
+      for path in sorted(pkt_dir.glob("*.json")):
+        if path.name == "index.json" or path.is_symlink():
+          continue
+        try:
+          pkt = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+          continue
+        if isinstance(pkt, dict) and isinstance(pkt.get("session_id"), str):
+          sid = pkt["session_id"]
+          if sid != safe_sid and sid not in candidate_origins:
+            candidate_origins.append(sid)
+
+    with st.locked():
+      state = st.session(safe_sid)
+      adopted_map = state.setdefault("adopted_jobs", {})
+      for origin_sid in candidate_origins:
+        try:
+          st.key(origin_sid)
+        except ValueError:
+          continue
+        for jid in _eligible_jobs_for_origin(origin_sid, root, am_task_id):
+          safe_jid = st.key(jid)
+          job = st.read("job-" + safe_jid + ".json")
+          if not isinstance(job, dict) or job.get("session_id") != origin_sid:
+            continue
+          adopted_map[safe_jid] = {
+            "origin_session_id": origin_sid,
+            "am_root": str(root),
+            "am_task_id": am_task_id,
+            "lease_epoch": epoch,
+            "adopted_at": time.time(),
+          }
+          trail = job.setdefault("adopted_by", [])
+          if not any(isinstance(t, dict) and t.get("session_id") == safe_sid and t.get("lease_epoch") == epoch for t in trail):
+            trail.append({"session_id": safe_sid, "lease_epoch": epoch, "adopted_at": time.time()})
+            st.write("job-" + safe_jid + ".json", job)
+          adopted_ids.append(safe_jid)
+          if job.get("status") in ACTIVE - {"orphaned"}:
+            active_ids.append(safe_jid)
+          elif not job_view_for_caller(job, safe_sid).get("collected_at"):
+            uncollected_ids.append(safe_jid)
+      st.save_session(safe_sid, state)
+
+  return {
+    "linked": True,
+    "am_root": str(root),
+    "am_task_id": am_task_id,
+    "lease_epoch": epoch,
+    "sessions_scanned": len(candidate_origins),
+    "adopted_jobs": adopted_ids,
+    "active_jobs": active_ids,
+    "uncollected_jobs": uncollected_ids,
+  }
 
 
 def _sync(session_id: str, scope: str = "") -> dict[str, Any]:
@@ -92,9 +373,24 @@ def sync(session_id: str) -> dict[str, Any]:
 
 
 def link(session_id: str, action: str = "report", am_task_id: str = "", am_root: str = "",
-         next_step: str = "", delegate_task_id: str = "", work_item: str = "") -> dict[str, Any]:
-  """Bind a session to an existing am task or export/read its structured handoff."""
+         next_step: str = "", delegate_task_id: str = "", work_item: str = "",
+         claim_token: str = "") -> dict[str, Any]:
+  """Bind a session to an existing am task, adopt Orca bot jobs, or export/read its handoff."""
   st.key(session_id)
+  if action in {"orca-bind", "adopt"} and (delegate_task_id or work_item):
+    raise ValueError("Orca actions do not accept task scope arguments. Use bind for scoped handoff.")
+  if action == "orca-bind":
+    if os.environ.get("DELEGATE_WORKER"):
+      raise ValueError("Delegated workers cannot register an Orca binding")
+    st.key(am_task_id)
+    root = _resolve_am_root(am_root)
+    if not (root / "tasks" / (am_task_id + ".json")).is_file():
+      raise ValueError("orca-bind requires an existing am task")
+    with st.locked():
+      binding = _register_orca_binding_locked(session_id, root, am_task_id)
+    return {"linked": True, "orca_binding": binding}
+  if action == "adopt":
+    return adopt(session_id, am_task_id, claim_token, am_root=am_root)
   scope = ""
   if work_item and not delegate_task_id:
     raise ValueError("work_item requires delegate_task_id")
@@ -116,7 +412,7 @@ def link(session_id: str, action: str = "report", am_task_id: str = "", am_root:
       state = st.session(session_id)
       binding = {"root": str(root), "task_id": am_task_id}
       if scope:
-        if state.get("am_binding"):
+        if state.get("am_binding") or state.get("orca_binding"):
           raise ValueError("Legacy session binding exists; use a new session for task-scoped links")
         for prior in state.get("am_bindings", {}).values():
           if prior["delegate_task_id"] == delegate_task_id and (not prior.get("work_item") or not work_item or prior["work_item"] == work_item):

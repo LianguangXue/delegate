@@ -3,6 +3,12 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.35.10
+
+- Add Orca bot cross-provider handoff support: `delegate_handoff` actions `orca-bind` (independent of `am_binding`) and `adopt` fenced by live `am` `lease_epoch` + `claim_token` with `am/.lock` -> `state.lock` ordering.
+- Isolate adopter views (`_view` non-persistable), per-caller delivery (`adopted_collections` / `adopted_communication`), per-session completion waiters, and worker `ORCA_*` environment stripping so non-Orca harnesses and origin Stop hooks remain unaffected.
+- Add `python3 scripts/install-hosts.py orca` with in-memory `tomllib` merge (empty inline table handling, symlink refusal, preflight skill check + rollback) without modifying the shared launcher or runtime image.
+
 ## delegate 0.35.9
 
 - Expose five Claude effort levels with per-role catalog details, preserve explicit effort and limit automatic reasoning to xhigh. Report CLI and observed effort separately.

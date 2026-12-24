@@ -249,6 +249,11 @@ def collect_garbage(apply: bool = False, retention_days: int = 14) -> dict[str, 
               if len(filtered) != len(state[field]):
                 state[field] = filtered
                 changed = True
+          if isinstance(state.get("adopted_jobs"), dict):
+            kept = {jid: meta for jid, meta in state["adopted_jobs"].items() if jid not in removed_job_ids}
+            if len(kept) != len(state["adopted_jobs"]):
+              state["adopted_jobs"] = kept
+              changed = True
           if changed:
             st.write(sess_path.name, state)
             counts["sessions_updated"] += 1

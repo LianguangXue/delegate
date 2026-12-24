@@ -259,7 +259,7 @@ def ensure_controller(loop_id: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "ab") as error:
       proc = subprocess.Popen([sys.executable, str(Path(loop["runtime_image"]["path"]) / "delegate.py"), "loop-worker", loop_id],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=error, start_new_session=True)
+        env=st.worker_environment(), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=error, start_new_session=True)
       watch_child(proc)
     with st.locked():
       loop = load(loop_id)

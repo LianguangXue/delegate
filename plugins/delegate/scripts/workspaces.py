@@ -21,7 +21,7 @@ _STDLIB_POPEN = subprocess.Popen
 def git_environment() -> dict[str, str]:
   """Isolate Git's repository and pathspec settings while preserving author identity."""
   return {
-    k: v for k, v in os.environ.items()
+    k: v for k, v in st.worker_environment().items()
     if not k.startswith("GIT_") or k.startswith(("GIT_AUTHOR_", "GIT_COMMITTER_"))
   }
 

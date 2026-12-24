@@ -19,20 +19,42 @@ def parent_deadline_status(job: dict[str, Any]) -> dict[str, Any] | None:
 
 def claim_parent_deadline(job: dict[str, Any], session_id: str, host: str) -> dict[str, Any] | None:
   """Claim one advisory across parent delivery paths, rechecking the job under the state lock."""
+  import handoff
+  is_owner = job["session_id"] == session_id
+  is_adopter = not is_owner and bool(handoff.is_adopted(session_id, job))
+  if not is_owner and not is_adopter:
+    return None
   limit = runtime.parent_warning_deadline(job, time.time())
-  if job["session_id"] != session_id or limit is None or limit in job.get("parent_deadline_warned_deadlines", []):
+  warned = (
+    job.get("parent_deadline_warned_deadlines", [])
+    if is_owner
+    else (job.get("adopted_deadline_warned") or {}).get(session_id, [])
+  )
+  if limit is None or limit in warned:
     return None
   with st.locked():
     current = st.job(job["id"])
-    if current["session_id"] != session_id or st.session(session_id).get("host_kind", "claude") != host:
+    if st.session(session_id).get("host_kind", "claude") != host:
+      return None
+    if is_owner and current["session_id"] != session_id:
+      return None
+    if is_adopter and not handoff.is_adopted(session_id, current):
       return None
     now = time.time()
     warning = runtime.parent_warning(current, now)
-    if warning is None or warning["deadline_at"] in current.get("parent_deadline_warned_deadlines", []):
+    cur_warned = (
+      current.get("parent_deadline_warned_deadlines", [])
+      if is_owner
+      else (current.get("adopted_deadline_warned") or {}).get(session_id, [])
+    )
+    if warning is None or warning["deadline_at"] in cur_warned:
       return None
     warning["claimed_at"] = now
-    current["parent_deadline_warning"] = warning
-    current.setdefault("parent_deadline_warned_deadlines", []).append(warning["deadline_at"])
+    if is_owner:
+      current["parent_deadline_warning"] = warning
+      current.setdefault("parent_deadline_warned_deadlines", []).append(warning["deadline_at"])
+    else:
+      current.setdefault("adopted_deadline_warned", {}).setdefault(session_id, []).append(warning["deadline_at"])
     st.write("job-" + current["id"] + ".json", current)
     return warning
 
@@ -50,16 +72,23 @@ def parent_deadline_notice(job_id: str, session_id: str, warning: dict[str, Any]
           "run its returned wait command again for completion.")
 
 
-def record_reply(job_id: str, payload_bytes: int, complete: bool, calls: int = 1) -> None:
-  """Count emitted parent payloads without logging report text or changing collection/verification."""
+def record_reply(job_id: str, payload_bytes: int, complete: bool, calls: int = 1,
+                 caller_session_id: str = "") -> None:
+  """Count emitted parent payloads per caller so adopters never pollute origin metrics."""
   try:
     jid = st.key(job_id)
     with st.locked():
-      if not (st.root() / ("job-" + jid + ".json")).is_file():
+      job = st.read("job-" + jid + ".json")
+      if not isinstance(job, dict):
         return
       name = "delivery-" + jid + ".json"
       record = st.read(name, {"event_id": "completion-" + jid, "job_id": jid, "attempts": 0})
-      counters = record.setdefault("parent_communication", {"calls": 0, "utf8_bytes": 0})
+      if caller_session_id and caller_session_id != job.get("session_id"):
+        counters = record.setdefault("adopted_communication", {}).setdefault(
+          caller_session_id, {"calls": 0, "utf8_bytes": 0}
+        )
+      else:
+        counters = record.setdefault("parent_communication", {"calls": 0, "utf8_bytes": 0})
       counters["calls"] += calls
       counters["utf8_bytes"] += payload_bytes
       if complete and "through_delivery" not in counters:
@@ -71,7 +100,8 @@ def record_reply(job_id: str, payload_bytes: int, complete: bool, calls: int = 1
 
 def record_tool_reply(name: str, value: Any, text: str) -> None:
   if name in {"delegate_job", "delegate_run"} and isinstance(value, dict) and (jid := value.get("job_id") or value.get("id")):
-    record_reply(jid, len(text.encode()), bool(value.get("result_delivery_complete")))
+    caller_sid = value.get("session_id") if isinstance(value.get("session_id"), str) else ""
+    record_reply(jid, len(text.encode()), bool(value.get("result_delivery_complete")), caller_session_id=caller_sid)
 
 
 # Waits before retry attempts 2..7 of an uncollected required result; afterwards only session replay remains.

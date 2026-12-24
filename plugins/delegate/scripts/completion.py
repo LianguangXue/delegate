@@ -8,7 +8,9 @@ import uuid
 import storage as st
 from lifecycle import ACTIVE, alive, identity, reconcile
 import delivery
+import handoff
 import hosts
+import result_delivery
 
 LEASE_SECONDS = 30
 
@@ -38,12 +40,15 @@ def parent_mode() -> str:
   return "unknown"
 
 
-def live(job: dict[str, Any]) -> list[dict[str, Any]]:
+def live(job: dict[str, Any], *, session_id: str | None = None) -> list[dict[str, Any]]:
   """Require both a fresh heartbeat and the original boot/start/PID, never just a flag."""
   now = time.time()
+  origin_sid = job.get("origin_session_id") or job.get("session_id")
   result = []
   for token, row in (job.get("completion_waiters") or {}).items():
     if row.get("status") != "watching" or not 0 <= now - row.get("heartbeat_at", 0) <= LEASE_SECONDS:
+      continue
+    if session_id is not None and (row.get("session_id") or origin_sid) != session_id:
       continue
     try:
       verified = alive(row.get("identity"))
@@ -54,14 +59,18 @@ def live(job: dict[str, Any]) -> list[dict[str, Any]]:
   return result
 
 
-def defers_stop(job: dict[str, Any]) -> bool:
-  """Keep required work open only for explicit notification mode with a viable waiter."""
+def defers_stop(job: dict[str, Any], *, session_id: str | None = None) -> bool:
+  """Keep required work open only for explicit notification mode with a viable origin waiter."""
+  origin_sid = job.get("origin_session_id") or job.get("session_id")
+  target_sid = session_id or job.get("session_id")
+  if target_sid != origin_sid:
+    return False
   return job.get("completion_mode") == "notify" and any(
     row.get("kind") in {"claude-asyncRewake", "host-background"} and row.get("parent_mode") in {"interactive", "streaming"}
-    for row in live(job))
+    for row in live(job, session_id=origin_sid))
 
 
-def register(job_id: str, kind: str) -> str:
+def register(job_id: str, kind: str, *, session_id: str = "") -> str:
   """Register only this process; callers already validated the owning session/job."""
   token = uuid.uuid4().hex
   record = identity(os.getpid())
@@ -70,11 +79,15 @@ def register(job_id: str, kind: str) -> str:
     raise ValueError("Cannot verify completion waiter process identity")
   with st.locked():
     job = st.job(job_id)
+    owner_sid = session_id or job.get("session_id", "")
     rows = {row["token"]: {k: v for k, v in row.items() if k != "token"} for row in live(job)}
-    if len(rows) >= 8:
+    same_session = [r for r in rows.values() if (r.get("session_id") or job.get("session_id")) == owner_sid]
+    if len(same_session) >= 8:
       raise ValueError("This job already has eight live completion waiters; use the existing waiter")
-    rows[token] = {"identity": record, "kind": kind, "parent_mode": mode, "status": "watching", "heartbeat_at": time.time(),
-                   "started_at": time.time()}
+    if len(rows) >= 32:
+      raise ValueError("This job already has too many live completion waiters across sessions")
+    rows[token] = {"identity": record, "kind": kind, "parent_mode": mode, "session_id": owner_sid,
+                   "status": "watching", "heartbeat_at": time.time(), "started_at": time.time()}
     job["completion_waiters"] = rows
     st.write("job-" + job_id + ".json", job)
   return token
@@ -101,15 +114,16 @@ def close(job_id: str, token: str) -> None:
 
 def describe(job: dict[str, Any]) -> dict[str, Any]:
   """Expose a usable waiter command and honest delivery/collection status."""
-  host = st.session(job["session_id"]).get("host_kind", "claude")
+  caller_sid = job["session_id"]
+  host = st.session(caller_sid).get("host_kind", "claude")
   suffix = " " + host if host in hosts.NATIVE_HOSTS else ""
-  watchers = live(job)
+  watchers = live(job, session_id=caller_sid)
   return {"mode": job.get("completion_mode", "wait"), "watcher_active": bool(watchers),
     "watchers": [{"kind": r["kind"], "parent_mode": r.get("parent_mode"),
                   "pid": r["identity"]["pid"], "heartbeat_at": r["heartbeat_at"]} for r in watchers],
-    "stop_may_defer": defers_stop(job),
+    "stop_may_defer": defers_stop(job, session_id=caller_sid),
     "wait_command": "delegate-agent wait" + suffix,
-    "wait_stdin": {"session_id": job["session_id"], "job_id": job["id"], "background": True},
+    "wait_stdin": {"session_id": caller_sid, "job_id": job["id"], "background": True},
     "delivery_scope": "Claude asyncRewake or host background-task completion while the session remains running; closed sessions replay pending notices",
     "instruction": "Run wait_command with wait_stdin through the host background-command facility; it does not collect or accept results"}
 
@@ -125,15 +139,16 @@ def wait(payload: dict[str, Any]) -> dict[str, Any]:
     hosts.check(payload)
   # Reuse the public ownership checks before registering a real waiter.
   service.jobs(sid, "watch" if background else "status", jid)
-  token = register(jid, "host-background" if background else "foreground")
+  token = register(jid, "host-background" if background else "foreground", session_id=sid)
   last_heartbeat = 0.0
   try:
     while True:
       job = reconcile(jid)
       if job["status"] not in ACTIVE - {"orphaned"}:
+        _, _, complete = result_delivery.proof(handoff.job_view_for_caller(job, sid))
         return {"id": jid, "session_id": sid, "status": job["status"],
           "notification": "Delegate finished; collect its result and validate the evidence before acceptance",
-          "needs_result": not bool(job.get("collected_at")), "next_result_call": {
+          "needs_result": not complete, "next_result_call": {
             "name": "delegate_job", "arguments": {"session_id": sid, "job_id": jid, "action": "result", "result_view": "auto"}}}
       if background and (warning := delivery.claim_parent_deadline(job, sid, hosts.caller_host())):
         return {"id": jid, "session_id": sid, "status": "running", "needs_result": False,

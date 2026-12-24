@@ -549,7 +549,7 @@ def _redact_structured(data: Any, env: dict[str, str], secret_values: list[str])
 
 def claude_command(value: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
   """Build a scoped Claude/Anthropic-compatible CLI worker without recursive plugins."""
-  env = {k: v for k, v in os.environ.items() if not k.startswith("ANTHROPIC_")}
+  env = {k: v for k, v in os.environ.items() if not k.startswith(("ANTHROPIC_", "ORCA_"))}
   for name in ("CLAUDECODE", "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_OAUTH_TOKEN",
                "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
                "CLAUDE_CODE_API_TYPE", "CLAUDE_CODE_HEADERS", "CLAUDE_CODE_EFFORT_LEVEL"):

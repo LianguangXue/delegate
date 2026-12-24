@@ -2,7 +2,7 @@
 
 [中文首页](../README.zh-CN.md) · [AGY 主会话与子任务](ANTIGRAVITY.zh-CN.md)
 
-当前实现：delegate 0.35.9；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
+当前实现：delegate 0.35.10；可选 am 0.4.0+。运行环境：Linux、Python 3.12+。
 
 持久排队、重复唤醒与定期回收使用独立用户级调度器。先旁路核对，再启用正式派发。[数据库选择、安装与回退](LIFECYCLE.zh-CN.md)。
 
@@ -174,6 +174,23 @@ python3 scripts/install-hosts.py antigravity
 `delegate-agent call antigravity` 配合相同 `session_id` 调用。
 
 agy 作为 MCP 宿主可以发起委派，也可以由 Delegate 调用官方原版 CLI 的 `agy -p` 执行子任务。使用原生 CLI 已登录的账号。建议先启用限定为只读文案和独立方案复核的自动角色，按实际质量和额度决定是否扩用。[AGY 推荐配置](ANTIGRAVITY.zh-CN.md) · [Google Antigravity 额外服务条款 §6](https://antigravity.google/terms)。
+
+## 2E. Orca Bot 跨 Provider 适配
+
+如果希望 Orca 管理的 Codex Bot（以及新创建的 Bot）复用共享 `DELEGATE_STATE_DIR` 并在
+Claude / Codex / Antigravity 之间无损接手未完成或未收集的委派任务，在已安装托管
+`delegate-agent` launcher 的前提下执行：
+
+```sh
+python3 scripts/install-hosts.py orca
+```
+
+该命令不改动共享 launcher 或冻结 runtime image，拒绝覆盖软链 `config.toml`，会在内存中
+通过 `tomllib` 校验后把 `[mcp_servers.delegate]` 安全合并到 `~/.codex/config.toml`（由 Orca
+自动同步至 `codex-runtime-home`）并链接 `~/.codex/skills/delegate`。在 Orca Bot 内可通过
+`delegate_handoff(action="orca-bind", ...)` 绑定持久 `orca-bot` 任务，切换 Provider 后持
+`am orca resume --claim --force --json` 签发的 `claim_token` 调用
+`delegate_handoff(action="adopt", ...)` 接手原会话的委派任务。
 
 ## 3. 可选：安装 am
 

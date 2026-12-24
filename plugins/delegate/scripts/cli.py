@@ -936,8 +936,12 @@ def main(
         if args.view not in {"auto", "file"} or args.offset or args.sha256 or args.force and not args.output:
           raise ValueError("Full export uses the entire current result; no paging args, and --force requires --output")
         if args.all:
+          import handoff
+          raw = st.job(args.job_id)
+          if raw["session_id"] != args.session_id and not handoff.is_adopted(args.session_id, raw):
+            raise ValueError("Job belongs to another session")
           job = reconcile(args.job_id)
-          if job["session_id"] != args.session_id:
+          if job["session_id"] != args.session_id and not handoff.is_adopted(args.session_id, job):
             raise ValueError("Job belongs to another session")
           if job["status"] in ACTIVE - {"orphaned"}:
             raise ValueError("Job is still active; use wait before requesting its full terminal report")
@@ -946,10 +950,11 @@ def main(
           sys.stdout.write(text)
           sys.stdout.flush()
           if not result_delivery.acknowledge(
-            job, result_delivery.fingerprint(text), 0, len(text), len(text), source="CLI explicit full stdout delivery"
+            job, result_delivery.fingerprint(text), 0, len(text), len(text),
+            source="CLI explicit full stdout delivery", caller_session_id=args.session_id
           ):
             raise ValueError("A full snapshot was printed, but the current result changed; fetch its new version")
-          delivery.record_reply(args.job_id, len(text.encode()), True)
+          delivery.record_reply(args.job_id, len(text.encode()), True, caller_session_id=args.session_id)
           return 0
         result = result_delivery.export(args.session_id, args.job_id, args.output, args.force)
       else:

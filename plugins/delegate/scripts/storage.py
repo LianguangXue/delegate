@@ -68,6 +68,11 @@ DEFAULT_CONFIG = {
 }
 
 
+def worker_environment() -> dict[str, str]:
+  """Keep the parent Orca session out of worker and helper processes."""
+  return {key: value for key, value in os.environ.items() if not key.startswith("ORCA_")}
+
+
 def root() -> Path:
   """Return the private state directory, overridable for isolated tests."""
   path = Path(os.environ.get("DELEGATE_STATE_DIR", str(Path.home() / ".claude" / "delegate")))
@@ -123,6 +128,8 @@ def sync_root() -> None:
 
 def write(name: str, value: Any) -> None:
   """Replace a JSON file atomically using a same-directory temporary file."""
+  if isinstance(value, dict) and value.get("_view"):
+    raise ValueError("Refusing to persist a caller-scoped view record")
   if WORKER_FENCE and name == "job-" + WORKER_FENCE[0] + ".json":
     old = read(name)
     if (not old or (old.get("status") in {"completed","failed","cancelled","timed_out"} and

@@ -72,8 +72,8 @@ DESCRIPTIONS = {
     "or read outcome metrics (never transfers am leases)."
   ),
   "delegate_handoff": (
-    "Bind session/task scope to an am task, set next_step, "
-    "or sync/report cross-agent handoffs (bind/next/sync/report)."
+    "Bind session/task scope to an am task, set next_step, sync/report, "
+    "or bind/adopt Orca bot jobs with an AM claim_token (bind/next/sync/report/orca-bind/adopt)."
   ),
   "delegate_task": (
     "Begin/update/finish/report task usage ledger or compare frozen case_key runs. "

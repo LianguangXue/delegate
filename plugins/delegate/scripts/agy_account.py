@@ -46,9 +46,9 @@ def check(job: dict, profile: dict) -> None:
 
 def environment(profile: dict) -> dict:
   if not profile:
-    return dict(os.environ)
+    return {k: v for k, v in os.environ.items() if not k.startswith("ORCA_")}
   # Bridge selects which process variables may pass through. Do not serialize their values.
-  env = {k: os.environ[k] for k in profile["inherit"] if k in os.environ}
+  env = {k: os.environ[k] for k in profile["inherit"] if k in os.environ and not k.startswith("ORCA_")}
   env.update(profile["paths"])
   return env
 

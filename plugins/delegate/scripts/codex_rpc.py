@@ -24,7 +24,7 @@ class CodexRPC:
                env_overrides: dict[str, str] | None = None) -> None:
     self.deadline = deadline
     self.cancelled = cancelled
-    env = dict(os.environ)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("ORCA_")}
     if env_overrides and (set(env_overrides) - {"CUDA_VISIBLE_DEVICES"} or any(not isinstance(v, str) for v in env_overrides.values())):
       raise ValueError("Only validated CUDA_VISIBLE_DEVICES can override a worker environment")
     env.update(env_overrides or {})

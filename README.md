@@ -4,7 +4,7 @@
 
 A shared delegation engine for Claude Code, Codex, Antigravity (AGY) and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.35.9. Activation is configurable; new installations default off.
+Version 0.35.10. Activation is configurable; new installations default off.
 
 Finished worker conversations are archived separately from the task report. Preview interrupted or historical cleanup with `delegate-agent history-repair`. [Conversation repair](docs/LIFECYCLE.zh-CN.md#修复原生对话列表)
 
@@ -122,6 +122,7 @@ For Codex, Antigravity or DSH, clone the repository and choose one installer com
 python3 scripts/install-hosts.py codex
 python3 scripts/install-hosts.py antigravity
 python3 scripts/install-hosts.py dsh --dsh-profile web
+python3 scripts/install-hosts.py orca
 ```
 
 In the CLI, `--host agy` identifies the parent. `ask agy` selects the worker. The full guide explains
@@ -246,6 +247,19 @@ require separate live validation. Local machine validation reports are not publi
 Claude session can link different task scopes to different am tasks. Legacy whole-
 session links remain supported but cannot coexist with task links. Overlapping scopes
 are refused. Scoped next steps, snapshot versions and source IDs stay separate.
+
+For Orca bot cross-provider switching, `delegate_handoff` also supports
+`action="orca-bind"` (independent of `am_binding`) and `action="adopt"` gated by an
+active `am` `lease_epoch` and `claim_token`. Adopters can read, wait, collect
+(`adopted_collections` / `adopted_communication`), and—while holding the current live
+`lease_epoch` under the `am/.lock` + Delegate lock order—control (`cancel`, `runtime`,
+`extend`, `tell`, `verify`) without mutating origin session ownership, `collected_at`,
+Stop hooks, or waiter deferral. Origin-only actions (`detach`, `archive`, `retain`)
+remain restricted, and worker processes strip `ORCA_*` environment variables.
+Use `bind` for task-scoped publication. Both `orca-bind` and `adopt` reject
+`delegate_task_id` and `work_item` to prevent accidental expansion of the scope.
+`python3 scripts/install-hosts.py orca` merges `[mcp_servers.delegate]` into
+`~/.codex/config.toml` safely without touching the shared launcher or runtime image.
 
 `delegate_inspect` supports `check`, `checkpoint` and `metrics`. Check reports current
 workspace/evidence and registered sibling liveness blockers, without taking leases.
