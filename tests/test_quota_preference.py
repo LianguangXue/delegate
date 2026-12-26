@@ -44,6 +44,28 @@ class PreferenceTests(unittest.TestCase):
     self.assertEqual(qp.signal("antigravity","claude-opus-5-5-high",sample,1000)["headroom"],81)
     self.assertFalse(qp.signal("antigravity","unknown",sample,1000))
 
+  def test_external_deadline_ignores_official_schedule_but_respects_floor(self):
+    with patch("quota_preference.time.time",return_value=1_000_000):
+      pref = qp.configure("prefer","codex",None,20,expected_reset="1970-01-13T08:00:00+08:00")
+      self.assertEqual(pref["expires_at"],1_036_800)
+      self.assertEqual(pref["expiry_source"],"expected_reset")
+      self.assertEqual(qp.current(1_036_800)["mode"],"shadow")
+      service.quota.assert_not_called()
+      for bad in ("1970-01-13T00:00", "1970-01-01T00:00Z", "2099-01-01T00:00Z"):
+        with self.assertRaises(ValueError):
+          qp.configure("prefer","codex",None,20,expected_reset=bad)
+      with self.assertRaises(ValueError):
+        qp.configure("prefer","codex",6,20,expected_reset="1970-01-13T00:00Z")
+      self.assertEqual(qp.current(),pref)
+    def candidate(name, rank, left):
+      return {"action":"delegate","provider":name,"capability_tier":1,"preference_rank":rank,
+              "expected_processed_tokens":100,"quota":{"remaining_percent":left,
+              "subscription":{"pool":name,"headroom":left,"surplus":-35}}}
+    a,b = candidate("claude",0,60), candidate("codex",1,65)
+    self.assertIs(routing_policy.select([a,b],1,preference_settings=pref)[0],b)
+    b["quota"]["subscription"]["headroom"]=20
+    self.assertIs(routing_policy.select([a,b],1,preference_settings=pref)[0],a)
+
   def test_until_reset_uses_real_timestamp_or_rejects(self):
     now = time.time()
     service.quota.return_value = {"status":"known","observed_at":now,"data":{"rateLimits":{

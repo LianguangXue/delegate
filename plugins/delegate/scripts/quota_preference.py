@@ -32,11 +32,16 @@ def current(now: float | None = None) -> dict:
     return fallback
   if override["expires_at"] > now:
     result.update({k:override[k] for k in ("mode","pool","expires_at","floor")})
+    if override.get("expiry_source") in ("expected_reset","provider_reset","duration"):
+      result["expiry_source"] = override["expiry_source"]
   return result
 
 
-def configure(mode: str, pool: str | None, hours: float | None, floor: float | None, *, until_reset: bool = False) -> dict:
+def configure(mode: str, pool: str | None, hours: float | None, floor: float | None, *,
+              until_reset: bool = False, expected_reset: str | None = None) -> dict:
   """Replace one global override atomically. Workers cannot write routing policy."""
+  if expected_reset is not None and (mode != "prefer" or hours is not None or until_reset):
+    raise ValueError("--expected-reset requires prefer without --hours or --until-reset")
   if until_reset and (mode not in ("prefer", "preserve") or hours is not None):
     raise ValueError("--until-reset requires a temporary preference without --hours")
   if mode == "status" and not pool and hours is None and floor is None:
@@ -51,6 +56,11 @@ def configure(mode: str, pool: str | None, hours: float | None, floor: float | N
   elif mode not in (*BASES, "clear") or pool or hours is not None or floor is not None:
     raise ValueError("Only prefer/preserve accept a pool, hours and floor")
   reset_at = None
+  if expected_reset is not None:
+    moment = datetime.fromisoformat(expected_reset)
+    if moment.tzinfo is None:
+      raise ValueError("Expected reset requires an explicit time zone, e.g. 2027-01-02T09:00:00+08:00")
+    reset_at = moment.timestamp()
   if until_reset:
     import service
     provider = "antigravity" if pool.startswith("agy-") else pool
@@ -68,10 +78,11 @@ def configure(mode: str, pool: str | None, hours: float | None, floor: float | N
     doc["base"] = mode if mode in BASES else doc.get("base", "shadow")
     doc.pop("override", None)
     if mode in ("prefer", "preserve"):
-      expiry = reset_at or stamp + hours * 3600
+      expiry = reset_at if reset_at is not None else stamp + hours * 3600
       if not stamp < expiry <= stamp + 720 * 3600:
         raise ValueError("Expiry must be in the next 720 hours")
-      doc["override"] = {"mode":mode, "pool":pool, "expires_at":expiry, "floor":floor}
+      source = "expected_reset" if expected_reset is not None else "provider_reset" if until_reset else "duration"
+      doc["override"] = {"mode":mode, "pool":pool, "expires_at":expiry, "floor":floor, "expiry_source":source}
     event = {"revision": doc["revision"], "at": stamp, "mode": mode, **doc.get("override", {})}
     doc["history"] = (doc.get("history", []) + [event])[-32:]
     st.write(FILE, doc)

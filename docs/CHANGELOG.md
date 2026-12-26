@@ -3,6 +3,10 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.36.1
+
+- Accept an external reset estimate as a preference deadline independently of provider quota resets.
+
 ## delegate 0.36.0
 
 - Add subscription routing preferences, expiring overrides, and shadow comparisons for automatic cross-provider plans. See [quota preference](ROUTING.zh-CN.md#额度偏好).
