@@ -13,6 +13,7 @@ import tempfile
 import time
 
 import storage as st
+import quota_preference
 from lifecycle import identity, stop_owned
 
 # Routing advice keeps the last known quota sample this long so a sampling gap does not flip the mode.
@@ -241,7 +242,7 @@ def recommendation(session_id: str) -> dict[str, Any]:
     mode, reason = "external-preferred", "Claude quota is unknown/stale. Conservatively preserve main-session capacity, without claiming it is exhausted."
   elif state["strategy"] == "balanced" and cr is not None and xr is not None and xr - cr >= 20:
     mode, reason = "external-preferred", "Claude has less relative headroom than Codex; prefer suitable external roles."
-  return {"mode": mode, "objective": policy["objective"], "reason": reason, "claude_remaining_percent": cr, "codex_remaining_percent": xr,
+  return {"mode": mode, "quota_preference":quota_preference.current(), "objective": policy["objective"], "reason": reason, "claude_remaining_percent": cr, "codex_remaining_percent": xr,
           "claude_quota": claude, "codex_quota_status": codex.get("status"), "external_agents": external,
           "quota_held": {"claude": _held(claude), "codex": _held(codex, 300)},
           "limits": policy, "scope": "current-session", "enforcement": "routing advice; explicit user selections prevail"}
@@ -301,6 +302,11 @@ def notice(session_id: str) -> tuple[str, str]:
     "avoid duplicate work or Claude-native subagents. Choose model/effort for expected total cost and query "
     "delegate_budget for raw evidence."
   )
+  pref = value.get("quota_preference", {})
+  if pref.get("mode") in ("prefer", "preserve", "surplus"):
+    signature += str(pref.get("revision")) + pref["mode"]
+    text += (" Quota preference: " + pref["mode"] + " " + pref.get("pool", "") +
+             ". Use agent=auto for independent work unless the user pins a role or model.")
   return signature, text
 
 

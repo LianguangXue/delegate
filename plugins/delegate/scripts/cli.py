@@ -821,6 +821,13 @@ def parser() -> argparse.ArgumentParser:
       group = sub.add_mutually_exclusive_group(required=True)
       group.add_argument("--evidence")
       group.add_argument("--evidence-file")
+  import quota_preference
+  sub = commands.add_parser("preference", help="Inspect or set global subscription routing preferences")
+  sub.add_argument("mode", nargs="?", default="status", choices=["status", "clear", "prefer", "preserve", *quota_preference.BASES])
+  sub.add_argument("pool", nargs="?", choices=quota_preference.POOLS)
+  sub.add_argument("--hours", type=float, help="Temporary override duration in hours (default 48)")
+  sub.add_argument("--floor", type=float, help="Stop favoring a pool at this remaining percent (default 20)")
+  sub.add_argument("--until-reset", action="store_true", help="Expire at the observed long-window reset")
   sub = commands.add_parser("doctor", help="Inspect this CLI's version and capabilities; no provider probes")
   sub.add_argument("--session-id")
   sub.add_argument("--host", choices=["claude", *host_choices])
@@ -898,6 +905,9 @@ def main(
       result = next((t for t in rows if t["name"] == args.tool), None) if args.tool else rows
       if result is None:
         raise ValueError("Unknown tool; run schema to list current names")
+    elif args.command == "preference":
+      import quota_preference
+      result = quota_preference.configure(args.mode, args.pool, args.hours, args.floor, until_reset=args.until_reset)
     elif args.command == "doctor":
       if args.session_id:
         hosts.check({"session_id": args.session_id})

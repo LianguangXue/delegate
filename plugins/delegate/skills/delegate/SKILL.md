@@ -4,7 +4,8 @@ description: "Use configured multi-provider delegation (委托 / 多模型调度
 disable-model-invocation: false
 argument-hint: "on | off | status | run <agent> <task> | report | plan | compare <case-key> | agents | providers"
 ---
-When `model_policy.latest_only` is on, leave model selection to `auto` unless the user pins a model.
+For independent work use agent/model/effort auto so the planner can honor quota preferences. Preserve user pins,
+required capabilities and independent review constraints. Inspect selection.quota_preference in the receipt.
 Claude Code uses Sonnet 5.6 for everyday work and Opus 5.6 for complex work. Prefer AGY Neon medium
 for routine tasks and Neon high for complex reviews. Never substitute a previous generation on timeout.
 

@@ -3,6 +3,10 @@
 This publication bundles the changes since the earlier 0.12.0 snapshot. Version
 numbers below describe implementation milestones, not separately published Git tags.
 
+## delegate 0.36.0
+
+- Add subscription routing preferences, expiring overrides, and shadow comparisons for automatic cross-provider plans. See [quota preference](ROUTING.zh-CN.md#额度偏好).
+
 ## delegate 0.35.10
 
 - Add Orca bot cross-provider handoff support: `delegate_handoff` actions `orca-bind` (independent of `am_binding`) and `adopt` fenced by live `am` `lease_epoch` + `claim_token` with `am/.lock` -> `state.lock` ordering.

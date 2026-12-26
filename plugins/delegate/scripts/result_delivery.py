@@ -133,7 +133,7 @@ def job_head(value: dict[str, Any], since: str = "") -> dict[str, Any]:
   if route:
     head["selection"] = {k: route[k] for k in ("providers_compared", "funding", "pilot", "remaining_percent",
       "objective", "expected_parent_tokens", "expected_parent_calls", "parent_estimate_source",
-      "reason", "alternative", "requested") if k in route}
+      "reason", "alternative", "requested", "quota_preference") if k in route}
   runtime = value.get("runtime") or {}
   if runtime.get("phase"):
     head["phase"] = runtime["phase"]

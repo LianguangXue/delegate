@@ -4,7 +4,9 @@
 
 A shared delegation engine for Claude Code, Codex, Antigravity (AGY) and DeepSeek Harness, with
 per-task model/effort, durable results and configured Claude/Codex/API workers.
-Version 0.35.10. Activation is configurable; new installations default off.
+Version 0.36.0. Activation is configurable; new installations default off.
+
+Use `delegate-agent preference status` to inspect [subscription preferences](docs/ROUTING.zh-CN.md#额度偏好).
 
 Finished worker conversations are archived separately from the task report. Preview interrupted or historical cleanup with `delegate-agent history-repair`. [Conversation repair](docs/LIFECYCLE.zh-CN.md#修复原生对话列表)
 

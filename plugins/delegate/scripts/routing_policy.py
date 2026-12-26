@@ -1,6 +1,7 @@
 """Reasoned per-subtask signals and explicit model-family preferences, without classifier inference."""
 from typing import Any
 import re
+import quota_preference
 
 LEVELS = {"trivial": 0, "simple": 1, "standard": 2, "complex": 3}
 KINDS = {"lookup", "documentation", "mechanical", "implementation", "review", "debugging", "architecture", "research"}
@@ -148,7 +149,8 @@ def lightweight_read(profile: dict[str, Any] | None, workflow: str, sensitive: b
 
 
 def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: bool = False,
-           objective: str = "parent-work", trial_bucket: int | None = None, trial_percent: int = 0) -> tuple[dict[str, Any], dict[str, Any]]:
+           objective: str = "parent-work", trial_bucket: int | None = None, trial_percent: int = 0,
+           preference_settings: dict | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
   """Choose among eligible routes without letting family preference hide cost or quota alternatives."""
   band = 1 + SELECTION_POLICY["cost_band_percent"] / 100
   pool = candidates
@@ -181,7 +183,9 @@ def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: b
   has_inline = any(c["action"] == "main" for c in close)
   chosen = min(close, key=ranks)
   experiment = {}
-  if read_pilot and trial_bucket is not None and trial_percent and chosen["action"] == "delegate":
+  settings = preference_settings or {"mode":"balanced"}
+  if (settings["mode"] in {"balanced","shadow"} and read_pilot and trial_bucket is not None
+      and trial_percent and chosen["action"] == "delegate"):
     # Both arms require the very same feasible choice; preserve inline, quota and work ceilings.
     challengers = [c for c in close if c["action"] == "delegate"
       and c.get("model_family") in {"terra", "deepseek-flash"}
@@ -197,6 +201,7 @@ def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: b
                     "baseline": route(chosen), "challenger": route(fast)}
       if arm == "fast":
         chosen = fast
+  chosen, preference_note = quota_preference.prefer(close, chosen, settings, ranks)
   # Keep the nearest alternative from another backend when one is eligible.
   # The same ceiling and quota decision must apply to the explanation as to the winner.
   alternatives = [c for c in candidates if c is not chosen]
@@ -225,7 +230,9 @@ def select(candidates: list[dict[str, Any]], desired_tier: int, *, read_pilot: b
       reason = next((criterion for criterion, first, second in
                      zip(criteria, ranks(chosen), ranks(alternative))
                      if first != second), "equally ranked; configured order")
-  return chosen, {**SELECTION_POLICY, "objective": objective,
+  if preference_note["applied"]:
+    reason = "quota preference " + settings["mode"] + " " + settings.get("pool", chosen["provider"])
+  return chosen, {**SELECTION_POLICY, "objective": objective, "quota_preference": preference_note,
     "order": ("eligible routes, expected parent work band, " + SELECTION_POLICY["order"]
               if parent_ceiling is not None else SELECTION_POLICY["order"]),
     "within_parent_band": within_parent_tokens if parent_ceiling is not None else None,

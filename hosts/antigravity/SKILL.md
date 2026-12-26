@@ -2,7 +2,8 @@
 name: delegate
 description: Delegate bounded work from Antigravity to Codex, DeepSeek, Claude Code, or Antigravity subagents with zero-token advisory routing, parent-controlled sandbox permissions, and durable results. Activate when dispatching substantial coding, review, architecture second opinions, or verification work.
 ---
-When `model_policy.latest_only` is on, leave model selection to `auto` unless the user pins a model.
+For independent work use agent/model/effort auto so the planner can honor quota preferences. Preserve user pins,
+required capabilities and independent review constraints. Inspect selection.quota_preference in the receipt.
 Claude Code uses Sonnet 5.6 for everyday work and Opus 5.6 for complex work. Prefer AGY Neon medium
 for routine tasks and Neon high for complex reviews. Never substitute a previous generation on timeout.
 

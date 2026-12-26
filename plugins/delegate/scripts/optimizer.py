@@ -10,6 +10,7 @@ import storage as st
 import accounting as ac
 import advisory
 import budget
+import quota_preference
 import attempts as at
 import capabilities
 import routing_policy as policy
@@ -990,7 +991,8 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
         else:
           source = "bootstrap"
           expected = startup + handoff + main_tokens + tier_overhead
-        quota_pressure = pressures[provider_name]
+        signal = quota_preference.signal(provider["kind"], model, quota, time.time())
+        quota_pressure = {**pressures[provider_name], "subscription": signal}
         if provider["kind"] == "antigravity":
           remaining = agy_remaining[model]
           quota_pressure = {**quota_pressure, "remaining_percent": remaining}
@@ -1045,8 +1047,11 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
       and requested_model == requested_effort == "auto"):
     identity = json.dumps(["bounded-fast-v1", task["id"], work_item], ensure_ascii=True)
     trial_bucket = int.from_bytes(hashlib.sha256(identity.encode()).digest()[:8], "big") % 100
+  settings = quota_preference.current()
+  if requested_model != "auto" or requested_effort != "auto" or resume_job or blind_context:
+    settings = {"mode":"balanced", "scope":"pinned or independent review"}
   selected, selection_policy = policy.select(candidates, desired_tier, read_pilot=read_pilot, objective=objective,
-    trial_bucket=trial_bucket, trial_percent=cfg["routing"]["fast_trial_percent"])
+    trial_bucket=trial_bucket, trial_percent=cfg["routing"]["fast_trial_percent"], preference_settings=settings)
   alternative = selection_policy["alternative"]
   reason = f"{selected.get('agent', 'main')} ({selected.get('model') or 'parent model'}): {selection_policy['deciding_factor']}"
   if alternative:
@@ -1066,6 +1071,7 @@ def plan(session_id: str, work_item: str = "main", operation: str = "read",
   comparison.update(objective=objective, expected_parent_tokens=selected["expected_parent_tokens"],
                     expected_parent_calls=selected.get("expected_parent_calls"),
                     parent_estimate_source=selected["parent_estimate_source"], funding=selected.get("funding"))
+  comparison["quota_preference"] = selection_policy["quota_preference"]
   if read_pilot:
     comparison["pilot"] = "bounded-read"
   if "experiment" in selection_policy:

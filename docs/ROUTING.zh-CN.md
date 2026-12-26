@@ -132,3 +132,20 @@ file-only 角色时仍会提前解释能力不符，不悄悄切账号。它不�
 - 指定模型和档位可用 `delegate-agent ask claude-review "复核改动" --model claude-opus-5-6 --effort xhigh --request-id review-1`。也可以只指定 `--effort`。
 - 自动选择时，简单任务通常用 low，日常任务用 medium，跨模块复核或复杂任务用 high。高风险、高不确定性且需要深度推理的复杂任务可用 xhigh。报告未通过验收后，下一次委派可以升级推理档位。max 仅供明确指定。
 - 任务详情的 `effort_observation` 记录请求档位、传给 CLI 的参数和后端回报的档位。未返回档位时显示 unknown。mismatch 表示回报与请求不一致。
+
+## 额度偏好
+
+在使用同一 Delegate 状态目录的终端中设置。仅影响新的跨后端自动规划。建议使用 `agent=auto` 并说明任务、范围、验收和工具要求。指定角色、模型、effort、盲审或恢复任务时保留原选择。不同任务共用此策略，最后一次设置替换先前的临时策略。
+
+```sh
+delegate-agent preference status
+delegate-agent preference prefer codex --hours 48 --floor 20
+delegate-agent preference prefer codex --until-reset
+delegate-agent preference preserve claude --hours 6
+delegate-agent preference clear
+```
+
+- `balanced` 使用常规路由。默认 `shadow` 只记录盈余建议。选择 `surplus` 才按盈余实际分配。设置这三种基础策略会清除临时设置。临时设置到期或 clear 后恢复基础策略。
+- `prefer` 在相同能力档位、主会话预计工作量和总工作量允许范围内优先选指定池。可选 codex、claude、agy-gemini、agy-third-party。所有已报告窗口均须高于阈值，默认 20%。这是偏好阈值，低于阈值仍可由常规路由选中。硬保留线由 quota_reserve_percent 管理。preserve 有其他合格订阅时优先让出该池。
+- 周期至少七天的窗口按剩余百分比减去剩余时间比例计算，取最低盈余，每十个百分点分一档。五小时窗口只限制余量。未知、过期或已过重置点的样本不加分。尚未校准每个任务的未来百分比消耗，因此并发执行可能越过偏好阈值。
+- 回执 `selection.quota_preference` 含原选择、建议、实际切换及策略版本。观察模式可对照同类任务的返工和主会话补充次数。计费 API 不参与订阅盈余评分。

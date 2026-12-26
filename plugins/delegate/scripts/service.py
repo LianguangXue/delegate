@@ -20,6 +20,7 @@ import advisory
 from codex_rpc import CodexRPC, models
 from lifecycle import ACTIVE, watch_child, execution_host, alive, identity, reconcile, cancel_orphan, group_running, has_active_group
 import budget
+import quota_preference
 import gc_store
 import handoff
 import thread_cleanup
@@ -448,6 +449,7 @@ def control(session_id: str, action: str = "status", agents: list[str] | None = 
           "persistent_tasks": state.get("loops", []),
           "routing": ({"mode":"host-aware planning", "parent_provider":state.get("parent_provider") or "unknown"}
             if state.get("host_kind") in hosts.NATIVE_HOSTS else budget.recommendation(session_id)),
+          "quota_preference": quota_preference.current(),
           "optimization_objective": cfg["routing"]["objective"],
           "configuration": str(st.root() / "config.json"), "default_for_new_sessions": cfg.get("default_mode", "off")}
 
